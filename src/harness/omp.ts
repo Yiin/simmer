@@ -9,6 +9,9 @@ import {
   workerPrompt
 } from './process'
 
+// omp (oh-my-pi) print mode. `--mode json` writes a session header, then one event per line;
+// each completed message arrives whole in `message_end`. A terminal failure exits nonzero.
+// runProcess closes stdin, so omp does not wait for piped input.
 export function run(options: RunOptions) {
   return runProcess(
     [
@@ -16,6 +19,11 @@ export function run(options: RunOptions) {
       '-p',
       '--mode',
       'json',
+      // Title generation would send an extra request to another model.
+      '--no-title',
+      // omp moves to a temp dir when it starts in ~, unless --cwd names the directory.
+      '--cwd',
+      options.cwd,
       ...flag('--model', options.model),
       ...flag('--thinking', options.effort),
       workerPrompt(options)

@@ -19,7 +19,7 @@ import { harnessNames, harnessRegistry } from '../src/harness/registry'
 
 let directory: string
 let originalPath: string | undefined
-const harnesses = ['claude', 'codex', 'pi'] satisfies Harness[]
+const harnesses = ['claude', 'codex', 'omp'] satisfies Harness[]
 
 beforeEach(() => {
   directory = mkdtempSync('/tmp/simmer-harness-')
@@ -250,9 +250,9 @@ test('Codex parses completed items and usage with workspace and network flags', 
   })
 })
 
-test('Pi uses its configured binary and totals completed assistant usage only', async () => {
+test('omp uses its configured binary and totals completed assistant usage only', async () => {
   const binary = fake(
-    'pi',
+    'omp',
     events([
       { type: 'session', version: 3 },
       { type: 'message_update', usage: { input: 900, output: 900 } },
@@ -275,31 +275,31 @@ test('Pi uses its configured binary and totals completed assistant usage only', 
         type: 'message_end',
         message: {
           role: 'assistant',
-          content: [{ type: 'text', text: 'Final Pi' }],
+          content: [{ type: 'text', text: 'Final omp' }],
           usage: { input: 60, output: 6, cacheRead: 600, cacheWrite: 0 }
         }
       },
       { type: 'turn_end', message: { role: 'assistant', usage: { input: 60, output: 6 } } },
       { type: 'agent_end', messages: [] }
     ]),
-    'custom pi'
+    'custom omp'
   )
-  expect(await run('pi', 1, binary)).toEqual({
+  expect(await run('omp', 1, binary)).toEqual({
     exitCode: 0,
-    finalMessage: 'Final Pi',
+    finalMessage: 'Final omp',
     usage: { inputTokens: 110, outputTokens: 10, cacheReadTokens: 1100, cacheWriteTokens: 40 },
     turns: 2,
     peakContext: 660,
     killedByWatchdog: false
   })
   expect(invocation()).toEqual({
-    arguments: ['-p', '--mode', 'json', defaultRoleText],
+    arguments: ['-p', '--mode', 'json', '--no-title', '--cwd', directory, defaultRoleText],
     cwd: directory,
     stdin: ''
   })
 })
 
-test.each(['codex', 'pi'] satisfies Harness[])(
+test.each(['codex', 'omp'] satisfies Harness[])(
   '%s defaults run the reviewer through Claude Opus',
   async (harness) => {
     fake(harness, '')
@@ -318,7 +318,7 @@ test.each(['codex', 'pi'] satisfies Harness[])(
   }
 )
 
-test.each(['codex', 'pi'] satisfies Harness[])(
+test.each(['codex', 'omp'] satisfies Harness[])(
   '%s selects its own configured roles after a harness override',
   async (harness) => {
     writeFileSync(
@@ -328,13 +328,13 @@ test.each(['codex', 'pi'] satisfies Harness[])(
         models: {
           claude: { reviewer: 'claude-review' },
           codex: { planner: 'gpt-plan', reviewer: 'gpt-review' },
-          pi: { planner: 'pi-plan', reviewer: 'pi-review' }
+          omp: { planner: 'omp-plan', reviewer: 'omp-review' }
         }
       })
     )
     fake(harness, '')
     await run(harness)
-    const prefix = harness === 'codex' ? 'gpt' : 'pi'
+    const prefix = harness === 'codex' ? 'gpt' : 'omp'
     expect(invocation().arguments.at(-1)).toBe(
       roleText
         .replace('planner:', `planner (model: ${prefix}-plan):`)
@@ -343,7 +343,7 @@ test.each(['codex', 'pi'] satisfies Harness[])(
   }
 )
 
-test.each(['codex', 'pi'] satisfies Harness[])(
+test.each(['codex', 'omp'] satisfies Harness[])(
   '%s includes every explicitly configured role model',
   async (harness) => {
     writeFileSync(
@@ -371,7 +371,7 @@ test.each(['codex', 'pi'] satisfies Harness[])(
   }
 )
 
-test.each(['codex', 'pi'] satisfies Harness[])(
+test.each(['codex', 'omp'] satisfies Harness[])(
   '%s prints the configured Claude Sonnet command',
   async (harness) => {
     writeFileSync(
@@ -460,11 +460,11 @@ test('Claude combines a custom role model with its own defaults', async () => {
   expect(agents.tester.model).toBe('opus')
 })
 
-test('Claude keeps its default roles when only Codex and Pi roles are configured', async () => {
+test('Claude keeps its default roles when only Codex and omp roles are configured', async () => {
   writeFileSync(
     join(directory, 'simmer.json'),
     JSON.stringify({
-      models: { codex: { reviewer: 'gpt-review' }, pi: { reviewer: 'pi-review' } }
+      models: { codex: { reviewer: 'gpt-review' }, omp: { reviewer: 'omp-review' } }
     })
   )
   fake('claude', '')
@@ -513,7 +513,7 @@ test.each(harnesses)('%s keeps its final text and usage on nonzero exit', async 
       { type: 'item.completed', item: { type: 'agent_message', text: 'Failed after work' } },
       { type: 'turn.completed', usage: { input_tokens: 25, output_tokens: 5 } }
     ],
-    pi: [
+    omp: [
       {
         type: 'message_end',
         message: {
@@ -576,8 +576,8 @@ setTimeout(() => { clearInterval(timer); process.stdout.write('\\n') }, 700)
 })
 
 test('stderr does not keep a silent worker alive', async () => {
-  fake('pi', "setInterval(() => process.stderr.write('busy\\n'), 30)")
-  expect(await run('pi', 0.005)).toEqual({
+  fake('omp', "setInterval(() => process.stderr.write('busy\\n'), 30)")
+  expect(await run('omp', 0.005)).toEqual({
     exitCode: 137,
     finalMessage: '',
     usage: undefined,
@@ -606,7 +606,7 @@ process.exit(0)
 
 test('the watchdog kills detached descendants and returns despite inherited stdout', async () => {
   fake(
-    'pi',
+    'omp',
     `
 import { spawn } from 'node:child_process'
 const child = spawn(process.execPath, ['-e',
@@ -616,7 +616,7 @@ writeFileSync('child-pid', String(child.pid))
 setInterval(() => {}, 1000)
 `
   )
-  expect(await run('pi', 0.005)).toEqual({
+  expect(await run('omp', 0.005)).toEqual({
     exitCode: 137,
     finalMessage: '',
     usage: undefined,
@@ -628,7 +628,7 @@ setInterval(() => {}, 1000)
 
 test('the watchdog finds detached children after their worker exits', async () => {
   fake(
-    'pi',
+    'omp',
     `
 import { spawn } from 'node:child_process'
 const child = spawn(process.execPath, ['-e',
@@ -638,7 +638,7 @@ child.unref()
 process.exit(0)
 `
   )
-  expect(await run('pi', 0.005)).toEqual({
+  expect(await run('omp', 0.005)).toEqual({
     exitCode: 0,
     finalMessage: '',
     usage: undefined,
@@ -692,7 +692,7 @@ setTimeout(() => {}, 400)
 test('commit activity must continue to prevent a watchdog kill', async () => {
   repository()
   fake(
-    'pi',
+    'omp',
     `
 setTimeout(() => Bun.spawnSync(['git', '-c', 'user.name=Harness Test',
   '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false',
@@ -700,7 +700,7 @@ setTimeout(() => Bun.spawnSync(['git', '-c', 'user.name=Harness Test',
 setInterval(() => {}, 1000)
 `
   )
-  expect((await run('pi', 0.005)).killedByWatchdog).toBe(true)
+  expect((await run('omp', 0.005)).killedByWatchdog).toBe(true)
   expect(git(['log', '-1', '--format=%s'])).toBe('progress')
 })
 

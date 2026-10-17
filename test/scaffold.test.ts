@@ -89,12 +89,12 @@ test('missing config uses the design defaults', async () => {
     push: false,
     keepMcp: false,
     harness: 'claude',
-    harnessPaths: { claude: 'claude', codex: 'codex', pi: 'pi' },
+    harnessPaths: { claude: 'claude', codex: 'codex', omp: 'omp' },
     watchdogMinutes: 20,
     models: {
       claude: { planner: 'opus', implementer: 'sonnet', reviewer: 'opus', tester: 'opus' },
       codex: { reviewer: 'claude:opus' },
-      pi: { reviewer: 'claude:opus' }
+      omp: { reviewer: 'claude:opus' }
     }
   })
 })
@@ -105,8 +105,8 @@ test('config loads every supported field', async () => {
     gate: 'bun test',
     push: true,
     keepMcp: true,
-    harness: 'pi',
-    harnessPaths: { claude: '/bin/claude', codex: '/bin/codex', pi: '/bin/pi' },
+    harness: 'omp',
+    harnessPaths: { claude: '/bin/claude', codex: '/bin/codex', omp: '/bin/omp' },
     watchdogMinutes: 0.5,
     models: {
       claude: { planner: 'plan', implementer: 'code', reviewer: 'review', tester: 'test' },
@@ -116,7 +116,12 @@ test('config loads every supported field', async () => {
         reviewer: 'gpt-review',
         tester: 'gpt-test'
       },
-      pi: { planner: 'pi-plan', implementer: 'pi-code', reviewer: 'pi-review', tester: 'pi-test' }
+      omp: {
+        planner: 'omp-plan',
+        implementer: 'omp-code',
+        reviewer: 'omp-review',
+        tester: 'omp-test'
+      }
     }
   })
   expect(await loadConfig(directory)).toMatchObject({
@@ -124,8 +129,8 @@ test('config loads every supported field', async () => {
     gate: 'bun test',
     push: true,
     keepMcp: true,
-    harness: 'pi',
-    harnessPaths: { claude: '/bin/claude', codex: '/bin/codex', pi: '/bin/pi' },
+    harness: 'omp',
+    harnessPaths: { claude: '/bin/claude', codex: '/bin/codex', omp: '/bin/omp' },
     watchdogMinutes: 0.5,
     models: {
       claude: { planner: 'plan', implementer: 'code', reviewer: 'review', tester: 'test' },
@@ -135,35 +140,40 @@ test('config loads every supported field', async () => {
         reviewer: 'gpt-review',
         tester: 'gpt-test'
       },
-      pi: { planner: 'pi-plan', implementer: 'pi-code', reviewer: 'pi-review', tester: 'pi-test' }
+      omp: {
+        planner: 'omp-plan',
+        implementer: 'omp-code',
+        reviewer: 'omp-review',
+        tester: 'omp-test'
+      }
     }
   })
 })
 
 test('partial nested config keeps only each harness defaults', async () => {
   writeConfig({
-    harnessPaths: { pi: '/opt/pi' },
+    harnessPaths: { omp: '/opt/omp' },
     models: {
       claude: { implementer: 'custom' },
       codex: { reviewer: 'gpt-review' },
-      pi: { planner: 'pi-plan' }
+      omp: { planner: 'omp-plan' }
     }
   })
   const config = await loadConfig(directory)
-  expect(config.harnessPaths).toMatchObject({ claude: 'claude', codex: 'codex', pi: '/opt/pi' })
+  expect(config.harnessPaths).toMatchObject({ claude: 'claude', codex: 'codex', omp: '/opt/omp' })
   expect(config.models).toMatchObject({
     claude: { planner: 'opus', implementer: 'custom', reviewer: 'opus', tester: 'opus' },
     codex: { reviewer: 'gpt-review' },
-    pi: { planner: 'pi-plan', reviewer: 'claude:opus' }
+    omp: { planner: 'omp-plan', reviewer: 'claude:opus' }
   })
 })
 
 test('empty harness maps preserve their own defaults', async () => {
-  writeConfig({ models: { claude: {}, codex: {}, pi: {} } })
+  writeConfig({ models: { claude: {}, codex: {}, omp: {} } })
   expect((await loadConfig(directory)).models).toMatchObject({
     claude: { planner: 'opus', implementer: 'sonnet', reviewer: 'opus', tester: 'opus' },
     codex: { reviewer: 'claude:opus' },
-    pi: { reviewer: 'claude:opus' }
+    omp: { reviewer: 'claude:opus' }
   })
 })
 
@@ -172,7 +182,7 @@ test('changing the selected harness does not copy another harness models', async
   const config = await loadConfig(directory)
   config.harness = 'codex'
   expect(config.models[config.harness]).toEqual({ reviewer: 'claude:opus' })
-  config.harness = 'pi'
+  config.harness = 'omp'
   expect(config.models[config.harness]).toEqual({ reviewer: 'claude:opus' })
   expect(config.models.claude.reviewer).toBe('custom')
 })
@@ -194,8 +204,8 @@ test.each([
     message: 'harnessPaths.codex must be a non-empty string'
   },
   {
-    config: { harnessPaths: { pi: false } },
-    message: 'harnessPaths.pi must be a non-empty string'
+    config: { harnessPaths: { omp: false } },
+    message: 'harnessPaths.omp must be a non-empty string'
   },
   { config: { watchdogMinutes: 0 }, message: 'watchdogMinutes must be a positive finite number' },
   { config: { watchdogMinutes: -1 }, message: 'watchdogMinutes must be a positive finite number' },
@@ -207,7 +217,7 @@ test.each([
   { config: { models: [] }, message: 'models must be an object' },
   { config: { models: { planner: 'opus' } }, message: 'models.planner is unknown' },
   { config: { watchdogMinute: 20 }, message: 'watchdogMinute is unknown' },
-  { config: { harnessPaths: { typo: 'pi' } }, message: 'harnessPaths.typo is unknown' },
+  { config: { harnessPaths: { typo: 'omp' } }, message: 'harnessPaths.typo is unknown' },
   { config: { models: { typo: 'opus' } }, message: 'models.typo is unknown' },
   { config: [], message: 'simmer.json must be an object' },
   { config: null, message: 'simmer.json must be an object' }
@@ -237,7 +247,7 @@ test.each(harnessNames)('%s validates its role map', async (harness) => {
   }
 })
 
-test.each(['codex', 'pi'])('%s accepts Claude processes for every role', async (harness) => {
+test.each(['codex', 'omp'])('%s accepts Claude processes for every role', async (harness) => {
   for (const role of ['planner', 'implementer', 'reviewer', 'tester']) {
     writeConfig({ models: { [harness]: { [role]: ' claude:sonnet ' } } })
     expect((await loadConfig(directory)).models).toMatchObject({

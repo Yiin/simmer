@@ -5,8 +5,8 @@ import { run as codex } from './codex'
 import { run as crush } from './crush'
 import { run as gemini } from './gemini'
 import { run as kimi } from './kimi'
+import { run as omp } from './omp'
 import { run as opencode } from './opencode'
-import { run as pi } from './pi'
 import type { HarnessResult, RunOptions } from './process'
 
 type HarnessDefinition = {
@@ -34,9 +34,9 @@ export const harnessRegistry = {
     supportsEffort: true,
     supportsRelay: false
   },
-  pi: {
-    defaultBinary: 'pi',
-    run: pi,
+  omp: {
+    defaultBinary: 'omp',
+    run: omp,
     defaultModels: { reviewer: 'claude:opus' },
     supportsEffort: true,
     supportsRelay: false

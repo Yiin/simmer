@@ -2,7 +2,7 @@
 
 simmer runs a bd epic unattended. It takes one ready child at a time, hands it to a fresh headless agent in its own worktree, checks the result, and lands it on the base branch. bd is the only state store, so a crashed run resumes by running the same command again.
 
-It runs on eight harnesses: Claude Code, Codex, Pi, Gemini CLI, Kimi, OpenCode, Crush, and Antigravity (`agy`). Each one uses your own login or API key for that CLI.
+It runs on eight harnesses: Claude Code, Codex, omp, Gemini CLI, Kimi, OpenCode, Crush, and Antigravity (`agy`). Each one uses your own login or API key for that CLI.
 
 It replaces `t3 epic cook`. It does not need t3code, forge, or a server.
 
@@ -25,7 +25,7 @@ simmer lane <brief-file> --worktree <dir>
                                   run one free-form brief on one harness; for coordinators
 ```
 
-Common flags: `--harness claude|codex|pi|gemini|kimi|opencode|crush|agy`, `--json` (one JSON event per line on stdout, for forge).
+Common flags: `--harness claude|codex|omp|gemini|kimi|opencode|crush|agy`, `--json` (one JSON event per line on stdout, for forge).
 
 ## One lane
 
@@ -54,7 +54,7 @@ It sends the full text of the brief file as the prompt and nothing else. It does
 |---|---|---|
 | Claude Code | `--model` | `--effort` |
 | Codex | `-m` | `-c model_reasoning_effort="<e>"` |
-| Pi | `--model` | `--thinking` |
+| omp | `--model` | `--thinking` |
 | Gemini CLI | `--model` | not supported |
 | Kimi | `--model` | not supported |
 | OpenCode | `--model` | `--variant` |
@@ -111,7 +111,7 @@ Nothing is kept in memory across commands. `simmer run <epic>` after a crash fin
       "tester": "opus"
     },
     "codex": { "reviewer": "claude:opus" },
-    "pi": { "reviewer": "claude:opus" }
+    "omp": { "reviewer": "claude:opus" }
   }
 }
 ```
@@ -120,7 +120,7 @@ Nothing is kept in memory across commands. `simmer run <epic>` after a crash fin
 
 In the maps of the other harnesses, `claude:<model>` runs that role as a one-shot Claude Code process. For example, setting `models.codex.reviewer` to `claude:sonnet` selects Claude Sonnet for review. simmer prints a complete script that writes the brief to a temporary file and runs `claude -p --model sonnet --permission-mode bypassPermissions "$(cat "$brief")" < /dev/null`. The script uses `claude` from `PATH`, not `harnessPaths.claude`. It removes the temporary file when the process exits. Claude role briefs must forbid repository edits. The main worker applies proposed changes. The worker watchdog covers these Claude role processes. A silent process can reach `watchdogMinutes` and trigger the watchdog.
 
-Claude receives role definitions through `--agents` JSON. Its map accepts plain model names, such as `opus`, and rejects `claude:<model>`. The other harnesses receive stage instructions in their prompts. Plain model hints stay in the selected harness. Set a plain reviewer model to use the selected harness for review. A hint that the harness cannot run does not select another harness. simmer does not generate Pi subagent config.
+Claude receives role definitions through `--agents` JSON. Its map accepts plain model names, such as `opus`, and rejects `claude:<model>`. The other harnesses receive stage instructions in their prompts. Plain model hints stay in the selected harness. Set a plain reviewer model to use the selected harness for review. A hint that the harness cannot run does not select another harness. simmer does not generate omp subagent config.
 
 simmer validates the config shape and non-empty model names. A `claude:` suffix must name a model without control characters or a leading `-`. It does not check provider availability. Flat role maps are invalid. Review model reports require verified process output or session metadata. Add `--output-format json` to the printed Claude command to inspect `modelUsage`. If the output does not identify the model, report it as unknown. The requested model and the model's own description do not prove which model ran.
 
@@ -130,7 +130,7 @@ simmer validates the config shape and non-empty model names. A `claude:` suffix 
 |---|---|
 | Claude Code | `claude -p --output-format stream-json --agents <json>` |
 | Codex | `codex exec --json -s danger-full-access` (the workspace-write sandbox cannot write a worktree's git dir) |
-| Pi | `pi -p --mode json` with stage instructions in the prompt |
+| omp | `omp -p --mode json --no-title --cwd <worktree>` with stage instructions in the prompt; stdin is closed so print mode does not wait for piped input |
 | Gemini CLI | `gemini -p "<prompt>" --output-format stream-json --approval-mode yolo --sandbox=false --skip-trust` |
 | Kimi | `kimi -p "<prompt>" --output-format stream-json` with stage instructions in the prompt; prompt mode auto-approves |
 | OpenCode | `OPENCODE_PERMISSION='{"*":"allow"}' opencode run --format json --auto --agent build --dir "<worktree>" "<prompt>"` with stage instructions in the prompt |

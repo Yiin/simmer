@@ -176,7 +176,7 @@ test('fails clearly when the brief is missing or empty', () => {
 const flags: Record<Harness, { model: string[]; effort: string[] }> = {
   claude: { model: ['--model', 'm1'], effort: ['--effort', 'high'] },
   codex: { model: ['-m', 'm1'], effort: ['-c', 'model_reasoning_effort="high"'] },
-  pi: { model: ['--model', 'm1'], effort: ['--thinking', 'high'] },
+  omp: { model: ['--model', 'm1'], effort: ['--thinking', 'high'] },
   gemini: { model: ['--model', 'm1'], effort: [] },
   kimi: { model: ['--model', 'm1'], effort: [] },
   opencode: { model: ['--model', 'm1'], effort: ['--variant', 'high'] },
@@ -225,8 +225,8 @@ test('leaves model and effort flags out when not given', () => {
 })
 
 test('defaults the harness from simmer.json in the worktree', () => {
-  writeFileSync(join(worktree, 'simmer.json'), JSON.stringify({ harness: 'pi' }))
-  fake('pi', '')
+  writeFileSync(join(worktree, 'simmer.json'), JSON.stringify({ harness: 'omp' }))
+  fake('omp', '')
   expect(lane([brief, '--worktree', worktree]).exitCode).toBe(0)
   expect(invocation()[0]).toBe('-p')
 })

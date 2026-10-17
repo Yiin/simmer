@@ -28,7 +28,7 @@ fi`,
       // cannot answer /hooks, and an untrusted hook is skipped, which passes secrets to the model.
       '--dangerously-bypass-hook-trust',
       // workspace-write keeps every .git path read-only, even with --add-dir, so a worker in a
-      // linked worktree could not commit. Claude and Pi workers run unsandboxed too.
+      // linked worktree could not commit. Claude and omp workers run unsandboxed too.
       '-s',
       'danger-full-access',
       '-C',
