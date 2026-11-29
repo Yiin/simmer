@@ -529,8 +529,8 @@ test.each(harnesses)('%s keeps its final text and usage on nonzero exit', async 
     exitCode: 9,
     finalMessage: 'Failed after work',
     usage: { inputTokens: 25, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0 },
-    // Pi reports usage per model call, so it knows its turns; the others report one total.
-    ...(harness === 'pi' ? { turns: 1, peakContext: 25 } : {}),
+    // omp reports usage per model call, so it knows its turns; the others report one total.
+    ...(harness === 'omp' ? { turns: 1, peakContext: 25 } : {}),
     killedByWatchdog: false
   })
 })
@@ -991,9 +991,9 @@ test('the relay hook prints the relay file once and is silent without one', () =
   expect(hook(file)).toEqual({ exitCode: 0, stdout: '' })
 })
 
-test('Pi and OpenCode report one turn per model call', async () => {
+test('omp and OpenCode report one turn per model call', async () => {
   fake(
-    'pi',
+    'omp',
     events([
       {
         type: 'message_end',
@@ -1009,7 +1009,7 @@ test('Pi and OpenCode report one turn per model call', async () => {
       }
     ])
   )
-  expect(await run('pi')).toMatchObject({ turns: 2, peakContext: 952 })
+  expect(await run('omp')).toMatchObject({ turns: 2, peakContext: 952 })
   fake(
     'opencode',
     events([

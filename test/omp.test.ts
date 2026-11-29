@@ -42,6 +42,8 @@ test('omp parses the live stream fixture and sums usage over every assistant mes
     exitCode: 0,
     finalMessage: 'DONE',
     usage: { inputTokens: 34954, outputTokens: 280, cacheReadTokens: 68672, cacheWriteTokens: 0 },
+    turns: 3,
+    peakContext: 34717,
     killedByWatchdog: false
   })
   const invocation = JSON.parse(readFileSync(join(directory, 'invocation.json'), 'utf8'))
