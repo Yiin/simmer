@@ -16,6 +16,7 @@ export type Config = {
   base: string
   gate: string
   push: boolean
+  keepMcp: boolean
   harness: Harness
   harnessPaths: Record<Harness, string>
   watchdogMinutes: number
@@ -105,6 +106,7 @@ export async function loadConfig(projectRoot = process.cwd()): Promise<Config> {
     'base',
     'gate',
     'push',
+    'keepMcp',
     'harness',
     'harnessPaths',
     'watchdogMinutes',
@@ -116,6 +118,8 @@ export async function loadConfig(projectRoot = process.cwd()): Promise<Config> {
   }
   const push = config.push === undefined ? false : config.push
   if (typeof push !== 'boolean') invalid('push', 'must be a boolean')
+  const keepMcp = config.keepMcp === undefined ? false : config.keepMcp
+  if (typeof keepMcp !== 'boolean') invalid('keepMcp', 'must be a boolean')
   const watchdogMinutes = config.watchdogMinutes === undefined ? 20 : config.watchdogMinutes
   if (
     typeof watchdogMinutes !== 'number' ||
@@ -138,6 +142,7 @@ export async function loadConfig(projectRoot = process.cwd()): Promise<Config> {
       'gate'
     ),
     push,
+    keepMcp,
     harness,
     harnessPaths: mapHarnesses(({ defaultBinary }, name) =>
       text(

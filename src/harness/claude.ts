@@ -9,6 +9,8 @@ import {
   usage
 } from './process'
 
+export const EMPTY_MCP_CONFIG = '{"mcpServers":{}}'
+
 // Prints the relay file once, so Claude Code hands its JSON ({"decision":"block","reason":...})
 // to the model after the tool call that just ended. The file moves aside, so it fires once.
 // The hook adds to the user's hooks; it does not replace them.
@@ -35,6 +37,9 @@ export function run(options: RunOptions) {
       ...flag('--model', options.model),
       ...flag('--effort', options.effort),
       ...(options.models ? ['--agents', JSON.stringify(agents(options.models))] : []),
+      ...(options.keepMcp === false
+        ? ['--strict-mcp-config', '--mcp-config', EMPTY_MCP_CONFIG]
+        : []),
       ...(relay ? ['--settings', relaySettings()] : [])
     ],
     relay ? { ...options, env: { ...options.env, SIMMER_RELAY_FILE: relay } } : options,

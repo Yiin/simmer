@@ -254,6 +254,116 @@ test('the PreInvocation bridge stops the run before the model reads a secret, an
   const stopped = invoke()
   expect(stopped.terminationBehavior).toBe('terminate')
   expect(existsSync(join(state, 'stopped'))).toBe(true)
+  expect(readFileSync(join(state, 'stopped'), 'utf8')).not.toContain('TEST-CANARY')
+})
+
+test('PreInvocation guard logs triggering tool name and file path or command without leaking output', () => {
+  const state = join(directory, 'state')
+  mkdirSync(state)
+  const hooks = agyHooks(hookScript, state)['simmer-guard']
+  const preToolCmd = hooks.PreToolUse[0]?.hooks[0]?.command ?? ''
+  const preInvokeCmd = hooks.PreInvocation[0]?.command ?? ''
+  const transcript = join(directory, 'transcript.jsonl')
+  const invoke = (conversationId: string) =>
+    runHook(
+      preInvokeCmd,
+      { hookEventName: 'PreInvocation', conversationId, transcriptPath: transcript },
+      {}
+    )
+
+  // Case 1: PreToolUse recorded stepIdx for a read_file call.
+  expect(
+    runHook(
+      preToolCmd,
+      {
+        hookEventName: 'PreToolUse',
+        conversationId: 'c-file',
+        stepIdx: 4,
+        toolCall: { name: 'read_file', args: { Path: '/repo/config/example.ts' } }
+      },
+      { SIMMER_AGY_CWD: directory }
+    )
+  ).toEqual({ decision: 'allow' })
+  writeFileSync(
+    transcript,
+    `${JSON.stringify({ step_index: 4, type: 'GENERIC', content: 'leaked TEST-CANARY value' })}\n`
+  )
+  const stoppedFile = invoke('c-file')
+  expect(stoppedFile.terminationBehavior).toBe('terminate')
+  const fileDetail = readFileSync(join(state, 'stopped'), 'utf8')
+  expect(fileDetail).toContain('step=4 tool=read_file path=/repo/config/example.ts')
+  expect(fileDetail).not.toContain('TEST-CANARY')
+  expect(fileDetail).not.toContain('leaked')
+  expect(stoppedFile.injectSteps[0].errorMessage.userMessage).toContain(
+    'step=4 tool=read_file path=/repo/config/example.ts'
+  )
+  expect(stoppedFile.injectSteps[0].errorMessage.userMessage).not.toContain('TEST-CANARY')
+
+  // Case 2: Transcript PLANNER_RESPONSE fallback for a run_command call (no prior PreToolUse entry).
+  writeFileSync(
+    transcript,
+    `${[
+      JSON.stringify({
+        step_index: 10,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          { name: 'read_file', args: { Path: '/repo/safe.ts' } },
+          { name: 'run_command', args: { CommandLine: 'cat /repo/output.log' } }
+        ]
+      }),
+      JSON.stringify({ step_index: 11, type: 'GENERIC', content: 'safe text' }),
+      JSON.stringify({ step_index: 12, type: 'GENERIC', content: 'secret TEST-CANARY here' })
+    ].join('\n')}\n`
+  )
+  const stoppedCmd = invoke('c-cmd')
+  expect(stoppedCmd.terminationBehavior).toBe('terminate')
+  const cmdDetail = readFileSync(join(state, 'stopped'), 'utf8')
+  expect(cmdDetail).toContain('step=12 tool=run_command command="cat /repo/output.log"')
+  expect(cmdDetail).not.toContain('TEST-CANARY')
+  expect(cmdDetail).not.toContain('secret TEST-CANARY')
+
+  // Case 3: Command itself contains a secret -> redacted instead of logged raw.
+  writeFileSync(
+    transcript,
+    `${[
+      JSON.stringify({
+        step_index: 20,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [{ name: 'run_command', args: { CommandLine: 'echo TEST-CANARY' } }]
+      })
+    ].join('\n')}\n`
+  )
+  const stoppedInline = invoke('c-inline')
+  expect(stoppedInline.terminationBehavior).toBe('terminate')
+  const inlineDetail = readFileSync(join(state, 'stopped'), 'utf8')
+  expect(inlineDetail).toContain('step=20 tool=run_command command="[redacted]"')
+  expect(inlineDetail).not.toContain('TEST-CANARY')
+})
+
+test('agy prints the guard stop diagnostic detail to stderr on exit 75', () => {
+  const binary = fakeAgy(
+    `writeFileSync(hookDir + '/state/stopped', 'secret-filter found text (step=4 tool=read_file path=/repo/foo.ts)\\n')
+process.stdout.write(${JSON.stringify(fixture)})`
+  )
+  const brief = join(directory, 'brief.md')
+  writeFileSync(brief, 'Do the task.')
+  const cliPath = join(import.meta.dir, '..', 'src/cli.ts')
+  const result = Bun.spawnSync(
+    [process.execPath, cliPath, 'lane', brief, '--worktree', directory, '--harness', 'agy'],
+    {
+      cwd: directory,
+      env: {
+        ...process.env,
+        PATH: `${directory}:${process.env.PATH ?? ''}`,
+        SIMMER_CLAUDE_SETTINGS: settings
+      }
+    }
+  )
+  expect(result.exitCode).toBe(75)
+  expect(result.stderr.toString()).toContain(
+    'simmer agy: guard hook stopped the run before the next model call: secret-filter found text (step=4 tool=read_file path=/repo/foo.ts)'
+  )
+  expect(binary).toBe(join(directory, 'agy'))
 })
 
 test('agy tool calls map to the Claude tools the guard hooks know', () => {

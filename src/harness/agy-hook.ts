@@ -10,12 +10,19 @@
 //                   (SIMMER_RELAY_FILE) goes to the model as a system message.
 // Usage: bun agy-hook.ts pre-tool|pre-invocation <state-dir>, hook JSON on stdin, answer on stdout.
 import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 export const STOP_MARKER = 'stopped'
+const TARGET_LIMIT = 200
+
+export type ToolAttribution = {
+  tool: string
+  command?: string
+  path?: string
+}
 
 // args: Claude Code runs the command with these arguments and no shell. blockOnFailure: onFailure "block".
 type HookCommand = { command: string; args?: string[]; timeout: number; blockOnFailure: boolean }
@@ -161,8 +168,103 @@ function common(payload: Record<string, unknown>) {
   }
 }
 
-export function preTool(payload: Record<string, unknown>, hooks: ClaudeHooks) {
-  const tool = claudeTool(record(payload.toolCall))
+function conversationKey(payload: Record<string, unknown>): string {
+  return String(payload.conversationId ?? 'agy').replace(/[^A-Za-z0-9-]/g, '_')
+}
+
+function stepNumber(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return value
+  if (typeof value === 'string' && /^\d+$/.test(value)) return Number(value)
+  return undefined
+}
+
+function compactTarget(value: string): string {
+  const single = value.replace(/\s+/g, ' ').trim()
+  return single.length > TARGET_LIMIT ? `${single.slice(0, TARGET_LIMIT)}...` : single
+}
+
+// Extracts only safe diagnostic metadata (tool name + command or file path), never file content or output.
+export function toolAttribution(toolCall: Record<string, unknown>): ToolAttribution | undefined {
+  const name = typeof toolCall.name === 'string' ? toolCall.name : ''
+  if (name === '') return undefined
+  const args = record(toolCall.args)
+  const path = [
+    args.Path,
+    args.AbsolutePath,
+    args.TargetFile,
+    args.FilePath,
+    args.File,
+    args.SearchPath,
+    args.DirectoryPath,
+    args.path,
+    args.file_path
+  ].find((value): value is string => typeof value === 'string' && value.trim() !== '')
+  const command = [args.CommandLine, args.command, args.Input].find(
+    (value): value is string => typeof value === 'string' && value.trim() !== ''
+  )
+  return {
+    tool: name,
+    ...(command !== undefined ? { command: compactTarget(command) } : {}),
+    ...(path !== undefined ? { path: compactTarget(path) } : {})
+  }
+}
+
+export function formatAttribution(info: ToolAttribution | undefined, stepIndex?: number): string {
+  const parts: string[] = []
+  if (stepIndex !== undefined) parts.push(`step=${stepIndex}`)
+  if (!info) {
+    parts.push('unknown tool')
+    return parts.join(' ')
+  }
+  parts.push(`tool=${info.tool}`)
+  if (info.command !== undefined) parts.push(`command=${JSON.stringify(info.command)}`)
+  if (info.path !== undefined) parts.push(`path=${info.path}`)
+  return parts.join(' ')
+}
+
+function toolsFile(stateDir: string, payload: Record<string, unknown>): string {
+  return join(stateDir, `tools-${conversationKey(payload)}.jsonl`)
+}
+
+function recordToolCall(
+  stateDir: string,
+  payload: Record<string, unknown>,
+  toolCall: Record<string, unknown>
+) {
+  const step = stepNumber(payload.stepIdx ?? payload.step_index)
+  const attribution = toolAttribution(toolCall)
+  if (step === undefined || attribution === undefined) return
+  try {
+    appendFileSync(toolsFile(stateDir, payload), `${JSON.stringify({ step, ...attribution })}\n`)
+  } catch {}
+}
+
+function loadRecordedTools(
+  stateDir: string,
+  payload: Record<string, unknown>
+): Map<number, ToolAttribution> {
+  const file = toolsFile(stateDir, payload)
+  const map = new Map<number, ToolAttribution>()
+  if (!existsSync(file)) return map
+  try {
+    for (const line of readFileSync(file, 'utf8').split('\n')) {
+      if (line === '') continue
+      const entry = record(JSON.parse(line))
+      const step = stepNumber(entry.step)
+      if (step === undefined || typeof entry.tool !== 'string' || entry.tool === '') continue
+      map.set(step, {
+        tool: entry.tool,
+        ...(typeof entry.command === 'string' ? { command: entry.command } : {}),
+        ...(typeof entry.path === 'string' ? { path: entry.path } : {})
+      })
+    }
+  } catch {}
+  return map
+}
+
+export function preTool(payload: Record<string, unknown>, hooks: ClaudeHooks, stateDir?: string) {
+  const toolCall = record(payload.toolCall)
+  const tool = claudeTool(toolCall)
   const input = { ...common(payload), hook_event_name: 'PreToolUse', ...tool }
   for (const group of hooks.PreToolUse) {
     if (!matches(group.matcher, tool.tool_name)) continue
@@ -171,34 +273,73 @@ export function preTool(payload: Record<string, unknown>, hooks: ClaudeHooks) {
       if (verdict.block) return { decision: 'deny', reason: verdict.reason }
     }
   }
+  if (stateDir !== undefined) recordToolCall(stateDir, payload, toolCall)
   // agy denies a tool when the answer has no decision, so an empty answer is not neutral.
   return { decision: 'allow' }
 }
 
-// Steps added to the transcript since the last call, as text. Only whole lines count.
-function newSteps(transcript: string, offsetFile: string): { texts: string[]; offset: number } {
+type TranscriptStep = {
+  stepIndex?: number
+  text: string
+  attribution?: ToolAttribution
+}
+
+// Steps added to the transcript since the last call, as text plus safe tool attribution. Only whole lines count.
+function newSteps(
+  transcript: string,
+  offsetFile: string,
+  recordedTools: Map<number, ToolAttribution>
+): { steps: TranscriptStep[]; offset: number } {
   const start = existsSync(offsetFile) ? Number(readFileSync(offsetFile, 'utf8')) || 0 : 0
   const data = readFileSync(transcript)
   const end = data.lastIndexOf(10) + 1
-  if (end <= start) return { texts: [], offset: start }
-  const texts = data
-    .subarray(start, end)
-    .toString('utf8')
-    .split('\n')
-    .flatMap((line) => {
-      try {
-        const step = record(JSON.parse(line))
-        if (step.type === 'USER_INPUT') return []
-        const text = [step.content, step.tool_calls, step.error]
-          .filter((value) => value !== undefined)
-          .map((value) => (typeof value === 'string' ? value : JSON.stringify(value)))
-          .join('\n')
-        return text === '' ? [] : [text]
-      } catch {
-        return []
+  if (end <= start) return { steps: [], offset: start }
+  const plannerTools = new Map<number, ToolAttribution>()
+  const steps: TranscriptStep[] = []
+  for (const line of data.subarray(start, end).toString('utf8').split('\n')) {
+    if (line === '') continue
+    try {
+      const step = record(JSON.parse(line))
+      const stepIndex = stepNumber(step.step_index)
+      if (
+        step.type === 'PLANNER_RESPONSE' &&
+        Array.isArray(step.tool_calls) &&
+        stepIndex !== undefined
+      ) {
+        for (let i = 0; i < step.tool_calls.length; i++) {
+          const attr = toolAttribution(record(step.tool_calls[i]))
+          if (attr !== undefined) plannerTools.set(stepIndex + 1 + i, attr)
+        }
       }
-    })
-  return { texts, offset: end }
+      if (step.type === 'USER_INPUT') continue
+      const text = [step.content, step.tool_calls, step.error]
+        .filter((value) => value !== undefined)
+        .map((value) => (typeof value === 'string' ? value : JSON.stringify(value)))
+        .join('\n')
+      if (text === '') continue
+      let attribution =
+        (stepIndex !== undefined ? recordedTools.get(stepIndex) : undefined) ??
+        (stepIndex !== undefined ? plannerTools.get(stepIndex) : undefined)
+      if (attribution === undefined && step.tool_call !== undefined) {
+        attribution = toolAttribution(record(step.tool_call))
+      }
+      if (
+        attribution === undefined &&
+        typeof step.tool_name === 'string' &&
+        step.tool_name !== ''
+      ) {
+        attribution = toolAttribution({ name: step.tool_name, args: record(step.tool_args) })
+      }
+      if (attribution === undefined && Array.isArray(step.tool_calls)) {
+        for (const call of step.tool_calls) {
+          attribution = toolAttribution(record(call))
+          if (attribution !== undefined) break
+        }
+      }
+      steps.push({ stepIndex, text, attribution })
+    } catch {}
+  }
+  return { steps, offset: end }
 }
 
 function stop(stateDir: string, reason: string) {
@@ -206,6 +347,32 @@ function stop(stateDir: string, reason: string) {
   return {
     injectSteps: [{ errorMessage: { userMessage: `simmer agy guard: ${reason}` } }],
     terminationBehavior: 'terminate'
+  }
+}
+
+function safeAttribution(
+  attribution: ToolAttribution | undefined,
+  hook: HookCommand,
+  payload: Record<string, unknown>
+): ToolAttribution | undefined {
+  if (!attribution) return undefined
+  const check = (value: string | undefined) => {
+    if (value === undefined) return undefined
+    const verdict = runClaudeHook(hook, {
+      ...common(payload),
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Bash',
+      tool_input: { command: '' },
+      tool_response: { stdout: value, stderr: '', interrupted: false }
+    })
+    return verdict.block || verdict.rewrite ? '[redacted]' : value
+  }
+  const command = check(attribution.command)
+  const path = check(attribution.path)
+  return {
+    tool: attribution.tool,
+    ...(command !== undefined ? { command } : {}),
+    ...(path !== undefined ? { path } : {})
   }
 }
 
@@ -217,26 +384,30 @@ export function preInvocation(
 ) {
   const transcript = typeof payload.transcriptPath === 'string' ? payload.transcriptPath : ''
   if (hooks.PostToolUse.length && transcript !== '' && existsSync(transcript)) {
-    const id = String(payload.conversationId ?? 'agy').replace(/[^A-Za-z0-9-]/g, '_')
-    const offsetFile = join(stateDir, `offset-${id}`)
-    const { texts, offset } = newSteps(transcript, offsetFile)
-    for (const text of texts) {
+    const offsetFile = join(stateDir, `offset-${conversationKey(payload)}`)
+    const recordedTools = loadRecordedTools(stateDir, payload)
+    const { steps, offset } = newSteps(transcript, offsetFile, recordedTools)
+    for (const step of steps) {
       const input = {
         ...common(payload),
         hook_event_name: 'PostToolUse',
         tool_name: 'Bash',
         tool_input: { command: '' },
-        tool_response: { stdout: text, stderr: '', interrupted: false }
+        tool_response: { stdout: step.text, stderr: '', interrupted: false }
       }
       // Run every PostToolUse hook whatever its matcher: the step's tool is not known here.
       for (const hook of hooks.PostToolUse.flatMap((group) => group.commands)) {
         const verdict = runClaudeHook(hook, input)
         if (verdict.block || verdict.rewrite) {
+          const source = formatAttribution(
+            safeAttribution(step.attribution, hook, payload),
+            step.stepIndex
+          )
           return stop(
             stateDir,
             verdict.rewrite
-              ? `${hook.command} found text in a tool result that it would remove; agy cannot remove it, so the run stops before the model reads it`
-              : verdict.reason
+              ? `${hook.command} found text in a tool result that it would remove (${source}); agy cannot remove it, so the run stops before the model reads it`
+              : `${verdict.reason} (${source})`
           )
         }
       }
@@ -264,7 +435,7 @@ async function main() {
   } catch {}
   try {
     const hooks = await claudeHooks()
-    if (event === 'pre-tool') return preTool(payload, hooks)
+    if (event === 'pre-tool') return preTool(payload, hooks, stateDir)
     if (event === 'pre-invocation' && stateDir) return preInvocation(payload, hooks, stateDir)
     throw new Error(`unknown hook event ${event}`)
   } catch (error) {

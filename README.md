@@ -34,20 +34,21 @@ Common flags: `--harness claude|codex|pi|gemini|kimi|opencode|crush|agy`, `--jso
 ```
 simmer lane <brief-file> --worktree <dir> [--harness <h>] [--model <m>] [--effort <e>]
             [--out <file>] [--usage-out <file>] [--context-ceiling <tokens>] [--max-relays <n>]
-            [--watchdog-minutes <n>] [--timeout-minutes <n>] [--json]
+            [--watchdog-minutes <n>] [--timeout-minutes <n>] [--keep-mcp] [--json]
 ```
 
 It sends the full text of the brief file as the prompt and nothing else. It does not claim a bead, add the cook-it prompt, run a gate, land commits, or create the worktree. The caller does all of that. The worktree must already exist.
 
 - `--harness` defaults to the `harness` in the worktree's `simmer.json`, else `claude`.
 - `--model` sets one model for the whole run. `--effort` sets the reasoning effort. Gemini and Kimi have no effort flag, so simmer ignores `--effort` there and says so on stderr.
+- On Claude, headless `simmer lane` passes `--strict-mcp-config --mcp-config '{"mcpServers":{}}'` by default so user/project MCP server schemas do not bloat static lane context. Pass `--keep-mcp` (or set `"keepMcp": true` in `simmer.json`) when a lane needs MCP tools.
 - The harness runs unattended with the same permission flags as `simmer child`, so it can commit in the worktree.
 - The final message goes to stdout, and to `--out` when given. Token usage goes to stderr when the harness reports it.
 - The watchdog kills a harness that prints nothing and makes no commit for 45 minutes. The run stops after 720 minutes in total.
 - Exit codes: 0 on success, 124 on timeout, 125 on a watchdog kill, otherwise the harness exit code. Each failure prints a one-line reason on stderr.
 - `--json` prints a `lane-started` event and a `done` event that holds the final message and usage.
 - `--usage-out <file>` writes usage as JSON: tokens, `turns` (model calls on the main thread), `peakContext` (the largest prompt one call sent: input plus cache read plus cache write), `relays`, one entry per agent run, and `summary`, a compact string for a routing ledger such as `out=463k cr=315M turns=212 peak=281k relays=1`. simmer rewrites the file at most every 2 s while the lane runs (`running: true`), so a watchdog can read it. Claude, Pi, OpenCode and agy report usage per model call, so they get `turns` and `peakContext`; the other harnesses report `null` there. agy also reports `thinkingTokens`.
-- `--context-ceiling <tokens>` relays the lane to a fresh agent when one model call's context passes the ceiling (Claude and agy; other harnesses ignore it with a warning). simmer adds a relay rule to the brief. At the ceiling it asks the agent, through a `PostToolUse` hook at the next tool boundary (agy: a system message from a `PreInvocation` hook before the next model call), to commit finished work, write a handoff and end with the line `RELAY-HANDOFF`. The fresh agent gets the brief plus that handoff. An agent that keeps working 20 turns after the request is stopped right after a tool call returns, and the fresh agent starts from git and the lane log. `--max-relays` caps relays (default 3). The last agent runs without a ceiling, and the report says so. The hook adds to the user's hooks; it does not replace them.
+- `--context-ceiling <tokens>` relays the lane to a fresh agent when one model call's context passes the ceiling (Claude and agy; other harnesses ignore it with a warning). simmer adds a relay rule to the brief. At the ceiling it asks the agent, through a `PostToolUse` hook at the next tool boundary (agy: a system message from a `PreInvocation` hook before the next model call), to commit finished work, write a handoff and end with the line `RELAY-HANDOFF`. The fresh agent gets the brief plus that handoff. An agent that keeps working 20 turns after the request is stopped right after a tool call returns, and the fresh agent starts from git and the lane log. `--max-relays` caps relays (default 8). The ceiling stays active on the final relay too: if the final agent crosses it, simmer stops the lane cleanly after the handoff (or grace stop) instead of running uncapped, and the report says so. The hook adds to the user's hooks; it does not replace them.
 
 | Harness | `--model` | `--effort` |
 |---|---|---|

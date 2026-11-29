@@ -49,6 +49,9 @@ export type RunOptions = {
   // simmer lane --context-ceiling: the harness delivers this JSON file to the model at the next
   // tool boundary once it exists (claude through a PostToolUse hook, agy through a PreInvocation hook).
   relaySignalFile?: string
+  // When false, Claude skips user/project MCP servers (--strict-mcp-config --mcp-config '{"mcpServers":{}}').
+  // simmer lane sets this to false by default unless --keep-mcp or simmer.json keepMcp: true is set.
+  keepMcp?: boolean
 }
 // claude -p exits 0 with an empty result when a hook stops the turn. secret-scrub does that when a
 // tool result held a secret, so the turn did not finish.

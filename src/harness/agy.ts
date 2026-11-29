@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -154,9 +154,13 @@ export async function run(options: RunOptions): Promise<HarnessResult> {
       },
       'inherit'
     )
-    if (existsSync(join(stateDir, STOP_MARKER))) {
+    const stopFile = join(stateDir, STOP_MARKER)
+    if (existsSync(stopFile)) {
+      const detail = readFileSync(stopFile, 'utf8').trim()
       process.stderr.write(
-        'simmer agy: a guard hook stopped the run before the next model call (a secret reached a tool result)\n'
+        detail
+          ? `simmer agy: guard hook stopped the run before the next model call: ${detail}\n`
+          : 'simmer agy: a guard hook stopped the run before the next model call (a secret reached a tool result)\n'
       )
       return { ...result, exitCode: HOOK_STOPPED_EXIT }
     }

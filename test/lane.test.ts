@@ -2,7 +2,13 @@ import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Harness } from '../src/config'
-import { type LaneUsage, parseLaneArgs, RELAY_GRACE_TURNS, usageSummary } from '../src/lane'
+import {
+  DEFAULT_MAX_RELAYS,
+  type LaneUsage,
+  parseLaneArgs,
+  RELAY_GRACE_TURNS,
+  usageSummary
+} from '../src/lane'
 
 const cliPath = join(import.meta.dir, '..', 'src/cli.ts')
 let directory: string
@@ -67,11 +73,13 @@ test('parses defaults', () => {
     out: undefined,
     usageOut: undefined,
     contextCeiling: undefined,
-    maxRelays: 3,
+    maxRelays: DEFAULT_MAX_RELAYS,
     watchdogMinutes: 45,
     timeoutMinutes: 720,
+    keepMcp: false,
     json: false
   })
+  expect(DEFAULT_MAX_RELAYS).toBe(8)
 })
 
 test('parses every flag', () => {
@@ -98,6 +106,7 @@ test('parses every flag', () => {
       '10',
       '--timeout-minutes',
       '0.5',
+      '--keep-mcp',
       '--json'
     ])
   ).toEqual({
@@ -112,6 +121,7 @@ test('parses every flag', () => {
     maxRelays: 0,
     watchdogMinutes: 10,
     timeoutMinutes: 0.5,
+    keepMcp: true,
     json: true
   })
 })
@@ -299,7 +309,7 @@ test('the overall timeout kills a busy harness', () => {
 // A fake Claude Code for relay tests. Each turn prints an assistant message with the given context,
 // then a tool result. After a tool result it acts like the relay hook: when simmer wrote the relay
 // file, it takes it and hands the reason to the agent. MODE picks how the agent answers it.
-function relayClaude(mode: 'handoff' | 'ignore', contexts: number[]) {
+function relayClaude(mode: 'handoff' | 'ignore', contexts: number[], laterContexts = [1000]) {
   return `
 import { appendFileSync, existsSync, readFileSync, renameSync } from 'node:fs'
 const prompt = process.argv[process.argv.indexOf('-p') + 1]
@@ -315,7 +325,7 @@ async function hook() {
   renameSync(file, file + '.sent')
   return JSON.parse(readFileSync(file + '.sent', 'utf8')).reason
 }
-const contexts = run === 1 ? ${JSON.stringify(contexts)} : [1000]
+const contexts = run === 1 ? ${JSON.stringify(contexts)} : ${JSON.stringify(laterContexts)}
 let asked
 for (let turn = 0; turn < contexts.length || (asked && ${JSON.stringify(mode)} === 'ignore'); turn++) {
   const context = contexts[Math.min(turn, contexts.length - 1)]
@@ -418,14 +428,14 @@ test('a relay hands off at the ceiling and a fresh agent continues from the hand
   expect(first).not.toContain('## Relay 1')
   const second = readFileSync(join(worktree, 'prompt-2.txt'), 'utf8')
   expect(second).toStartWith(readFileSync(brief, 'utf8'))
-  expect(second).toContain('## Relay 1 of at most 3')
+  expect(second).toContain('## Relay 1 of at most 8')
   expect(second).toContain('<handoff>\nDone: step one, commit abc123.\nNext: step two.\n</handoff>')
   expect(second).not.toContain('RELAY-HANDOFF\n</handoff>')
   expect(readFileSync(out, 'utf8')).toBe(
-    'FINISHED run 2\n\n---\nsimmer lane: this run used 1 relay(s) at a context ceiling of 8000 tokens (at most 3).'
+    'FINISHED run 2\n\n---\nsimmer lane: this run used 1 relay(s) at a context ceiling of 8000 tokens (at most 8).'
   )
   expect(result.stderr).toContain('context 9000 passed the ceiling 8000; asked for a relay handoff')
-  expect(result.stderr).toContain('relay 1 of at most 3: starting a fresh agent')
+  expect(result.stderr).toContain('relay 1 of at most 8: starting a fresh agent')
   expect(result.stderr).toEndWith(
     'usage: input 20, output 10, cache read 4000, cache write 0, turns 3, peak context 9000, relays 1\n'
   )
@@ -434,7 +444,8 @@ test('a relay hands off at the ceiling and a fresh agent continues from the hand
     turns: 3,
     peakContext: 9000,
     relays: 1,
-    maxRelays: 3,
+    maxRelays: 8,
+    stoppedAtCeiling: null,
     contextCeiling: 8000,
     runs: [
       { ended: 'relay', turns: 2, peakContext: 9000 },
@@ -447,9 +458,10 @@ test('a relay hands off at the ceiling and a fresh agent continues from the hand
   expect(existsSync(join(relayFile, '..'))).toBe(false)
 })
 
-test('the relay cap lets the last agent run past the ceiling', () => {
-  fake('claude', relayClaude('handoff', [9000, 9000]))
+test('the relay cap keeps the ceiling active on the final relay and stops cleanly with a handoff', () => {
+  fake('claude', relayClaude('handoff', [9000, 9000], [9200, 9500]))
   const out = join(directory, 'report.md')
+  const usage = join(directory, 'usage.json')
   const result = lane([
     brief,
     '--worktree',
@@ -458,18 +470,133 @@ test('the relay cap lets the last agent run past the ceiling', () => {
     '8000',
     '--max-relays',
     '1',
+    '--usage-out',
+    usage,
     '--out',
-    out
+    out,
+    '--json'
   ])
   expect(result.exitCode).toBe(0)
   expect(readFileSync(join(worktree, 'runs'), 'utf8')).toBe('1\n2\n')
   const second = readFileSync(join(worktree, 'prompt-2.txt'), 'utf8')
   expect(second).toContain('## Relay 1 of at most 1')
-  expect(second).not.toContain('## Relay rule')
-  expect(readFileSync(join(worktree, 'relay-file-2.txt'), 'utf8')).toBe('unset')
-  expect(readFileSync(out, 'utf8')).toEndWith(
-    '(at most 1). That is the cap, so the last agent ran without a ceiling.'
+  expect(second).toContain('## Relay rule (from simmer, the tool that runs you)')
+  expect(second).toContain('final relay for this lane')
+  expect(readFileSync(join(worktree, 'relay-file-2.txt'), 'utf8')).not.toBe('unset')
+  expect(readFileSync(join(worktree, 'asked-2.txt'), 'utf8')).toBe(
+    'SIMMER RELAY: your context is 9200 tokens, past the ceiling of 8000. This is the final relay; follow the relay rule in your brief now to commit finished work, write a handoff, and stop.'
   )
+  expect(readFileSync(out, 'utf8')).toEndWith(
+    'simmer lane: reached the relay cap (1) at a context ceiling of 8000 tokens (used 1 relay(s)); the final agent stopped cleanly with a handoff.'
+  )
+  expect(result.stderr).toContain(
+    'simmer lane: relay cap (1) reached at context ceiling 8000; stopping cleanly after final handoff'
+  )
+  expect(readJson(usage)).toMatchObject({
+    running: false,
+    relays: 1,
+    maxRelays: 1,
+    stoppedAtCeiling: 'handoff',
+    runs: [
+      { ended: 'relay', exitCode: 0 },
+      { ended: 'relay', exitCode: 0 }
+    ]
+  })
+  const events = result.stdout
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line))
+  expect(events.some((entry) => entry.event === 'relay-cap-reached')).toBe(true)
+  expect(events.at(-1)).toMatchObject({
+    event: 'done',
+    outcome: 'ceiling-cap',
+    exitCode: 0,
+    relays: 1,
+    stoppedAtCeiling: 'handoff'
+  })
+})
+
+test('a final relay that ignores the ceiling is stopped cleanly after grace turns', () => {
+  fake('claude', relayClaude('ignore', [9000], [9500]))
+  const out = join(directory, 'report.md')
+  const usage = join(directory, 'usage.json')
+  const result = lane([
+    brief,
+    '--worktree',
+    worktree,
+    '--context-ceiling',
+    '8000',
+    '--max-relays',
+    '1',
+    '--usage-out',
+    usage,
+    '--out',
+    out
+  ])
+  expect(result.exitCode).toBe(0)
+  expect(readFileSync(join(worktree, 'runs'), 'utf8')).toBe('1\n2\n')
+  expect(readFileSync(out, 'utf8')).toContain(
+    `simmer lane: reached the relay cap (1) at a context ceiling of 8000 tokens (used 1 relay(s)); simmer stopped the final agent after ${RELAY_GRACE_TURNS} grace turns without a handoff.`
+  )
+  expect(readJson(usage)).toMatchObject({
+    relays: 1,
+    maxRelays: 1,
+    stoppedAtCeiling: 'stopped',
+    runs: [
+      { ended: 'stopped', exitCode: 0 },
+      { ended: 'stopped', exitCode: 0 }
+    ]
+  })
+})
+
+test('--max-relays 0 still enforces the ceiling on the single run', () => {
+  fake('claude', relayClaude('handoff', [9000]))
+  const usage = join(directory, 'usage.json')
+  const out = join(directory, 'report.md')
+  const result = lane([
+    brief,
+    '--worktree',
+    worktree,
+    '--context-ceiling',
+    '8000',
+    '--max-relays',
+    '0',
+    '--usage-out',
+    usage,
+    '--out',
+    out
+  ])
+  expect(result.exitCode).toBe(0)
+  expect(readFileSync(join(worktree, 'runs'), 'utf8')).toBe('1\n')
+  expect(readFileSync(join(worktree, 'prompt-1.txt'), 'utf8')).toContain(
+    'final relay for this lane'
+  )
+  expect(readJson(usage)).toMatchObject({
+    relays: 0,
+    maxRelays: 0,
+    stoppedAtCeiling: 'handoff',
+    runs: [{ ended: 'relay', exitCode: 0 }]
+  })
+  expect(readFileSync(out, 'utf8')).toEndWith(
+    'simmer lane: reached the relay cap (0) at a context ceiling of 8000 tokens (used 0 relay(s)); the final agent stopped cleanly with a handoff.'
+  )
+})
+
+test('claude lanes disable MCP servers by default unless --keep-mcp or simmer.json keepMcp is set', () => {
+  fake('claude', claudeResult('ok'))
+  expect(lane([brief, '--worktree', worktree]).exitCode).toBe(0)
+  const defaultArgs = invocation()
+  expect(defaultArgs).toContain('--strict-mcp-config')
+  expect(defaultArgs[defaultArgs.indexOf('--mcp-config') + 1]).toBe('{"mcpServers":{}}')
+
+  expect(lane([brief, '--worktree', worktree, '--keep-mcp']).exitCode).toBe(0)
+  expect(invocation()).not.toContain('--strict-mcp-config')
+  expect(invocation()).not.toContain('--mcp-config')
+
+  writeFileSync(join(worktree, 'simmer.json'), JSON.stringify({ keepMcp: true }))
+  expect(lane([brief, '--worktree', worktree]).exitCode).toBe(0)
+  expect(invocation()).not.toContain('--strict-mcp-config')
+  expect(invocation()).not.toContain('--mcp-config')
 })
 
 test('an agent that ignores the relay request is stopped after a tool call', () => {

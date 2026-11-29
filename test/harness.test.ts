@@ -12,7 +12,7 @@ import { join } from 'node:path'
 import type { Harness } from '../src/config'
 import { loadConfig } from '../src/config'
 import { runHarness } from '../src/harness'
-import { relaySettings } from '../src/harness/claude'
+import { EMPTY_MCP_CONFIG, relaySettings } from '../src/harness/claude'
 import { run as runCodex } from '../src/harness/codex'
 import { rolePrompt, type TurnProgress } from '../src/harness/process'
 import { harnessNames, harnessRegistry } from '../src/harness/registry'
@@ -957,6 +957,16 @@ test('Claude adds the relay hook and its file only when a relay file is given', 
   const args = invocation().arguments
   expect(args[args.indexOf('--settings') + 1]).toBe(relaySettings())
   expect(readFileSync(join(directory, 'relay-env.txt'), 'utf8')).toBe(file)
+
+  await harnessRegistry.claude.run({ ...options, relaySignalFile: file, keepMcp: false })
+  const stripped = invocation().arguments
+  expect(stripped).toContain('--strict-mcp-config')
+  expect(stripped[stripped.indexOf('--mcp-config') + 1]).toBe(EMPTY_MCP_CONFIG)
+  expect(stripped[stripped.indexOf('--settings') + 1]).toBe(relaySettings())
+
+  await harnessRegistry.claude.run({ ...options, keepMcp: true })
+  expect(invocation().arguments).not.toContain('--strict-mcp-config')
+  expect(invocation().arguments).not.toContain('--mcp-config')
 })
 
 test('the relay hook prints the relay file once and is silent without one', () => {

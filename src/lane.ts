@@ -20,9 +20,11 @@ export type LaneOptions = {
   maxRelays: number
   watchdogMinutes: number
   timeoutMinutes: number
+  keepMcp: boolean
   json: boolean
 }
 
+export const DEFAULT_MAX_RELAYS = 8
 export const RELAY_MARKER = 'RELAY-HANDOFF'
 export const RELAY_GRACE_TURNS = 20
 const HANDOFF_LIMIT = 8000
@@ -42,10 +44,13 @@ Options:
   --usage-out <file>          Write usage as JSON to this file, after every turn and at the end
   --context-ceiling <tokens>  Relay to a fresh agent when a turn's context passes this size
                               (claude and agy; other harnesses ignore it with a warning)
-  --max-relays <n>            Relays per run at most (default 3); the last agent runs past
-                              the ceiling
+  --max-relays <n>            Relays per run at most (default ${DEFAULT_MAX_RELAYS}); the ceiling stays active
+                              on the final relay and stops cleanly with a handoff instead of
+                              running uncapped
   --watchdog-minutes <n>      Kill the harness after n silent minutes (default 45)
   --timeout-minutes <n>       Kill the harness after n minutes in total (default 720)
+  --keep-mcp                  Keep user/project MCP servers on Claude (default: disabled to
+                              trim static context; also settable via simmer.json keepMcp: true)
   --json                      Print JSON events instead of the final message
   -h, --help                  Show help
 
@@ -55,7 +60,9 @@ Relay: with --context-ceiling, the brief gets a relay rule. When a turn's contex
 ceiling, simmer asks the agent, at its next tool boundary, to commit finished work, write a
 handoff and end with the line ${RELAY_MARKER}. A fresh agent then gets the brief plus that
 handoff. An agent that keeps working ${RELAY_GRACE_TURNS} turns after the request is stopped
-after a tool call returns, and the fresh agent starts from git and the lane log.
+after a tool call returns, and the fresh agent starts from git and the lane log. On the final
+relay (--max-relays reached), the ceiling stays active and the lane stops cleanly after the
+handoff (or grace stop) instead of starting another agent.
 `
 
 function positiveMinutes(value: string | undefined, flag: string, fallback: number): number {
@@ -105,6 +112,7 @@ export function parseLaneArgs(args: string[]): LaneOptions | undefined {
       'max-relays': { type: 'string' },
       'watchdog-minutes': { type: 'string' },
       'timeout-minutes': { type: 'string' },
+      'keep-mcp': { type: 'boolean' },
       json: { type: 'boolean' }
     }
   })
@@ -126,9 +134,10 @@ export function parseLaneArgs(args: string[]): LaneOptions | undefined {
     out: values.out,
     usageOut: values['usage-out'],
     contextCeiling: count(values['context-ceiling'], '--context-ceiling', 1),
-    maxRelays: count(values['max-relays'], '--max-relays', 0) ?? 3,
+    maxRelays: count(values['max-relays'], '--max-relays', 0) ?? DEFAULT_MAX_RELAYS,
     watchdogMinutes: positiveMinutes(values['watchdog-minutes'], '--watchdog-minutes', 45),
     timeoutMinutes: positiveMinutes(values['timeout-minutes'], '--timeout-minutes', 720),
+    keepMcp: values['keep-mcp'] ?? false,
     json: values.json ?? false
   }
 }
@@ -154,6 +163,7 @@ export type LaneUsage = Usage & {
   contextCeiling: number | null
   relays: number
   maxRelays: number
+  stoppedAtCeiling: 'handoff' | 'stopped' | null
   runs: LaneRun[]
   // The compact string for the routing ledger's cost field.
   summary: string
@@ -187,7 +197,10 @@ function formatUsage(value: LaneUsage, ceiling: boolean): string {
   ].join(', ')
 }
 
-function relayRule(ceiling: number): string {
+function relayRule(ceiling: number, finalRun: boolean): string {
+  const after = finalRun
+    ? 'This is the final relay for this lane, so simmer will stop the lane cleanly after your handoff instead of starting another agent.'
+    : 'A fresh agent then continues from this brief and your handoff.'
   return `
 
 ## Relay rule (from simmer, the tool that runs you)
@@ -196,7 +209,7 @@ This run has a context ceiling of ${ceiling} tokens. When your context passes it
 2. Commit finished work in logical commits. Do not push or land half-done work.
 3. Write a short handoff into your lane log, if this brief names one.
 4. End your reply with the handoff: what is done (with commit SHAs), what is next, which files are uncommitted and why, and any trap the next agent must know. The last line of the reply must be exactly ${RELAY_MARKER}
-A fresh agent then continues from this brief and your handoff.`
+${after}`
 }
 
 function relaySection(relay: number, maxRelays: number, handoff: string | undefined): string {
@@ -216,13 +229,13 @@ You continue the work of an earlier agent on this brief. ${earlier}
 Start with \`git status\` and \`git log --oneline -15\` in the worktree, and read the lane log this brief names. Do not redo finished work. Where the handoff and git disagree, trust git.`
 }
 
-// The prompt for one agent run: the brief, the relay rule while relays remain, and the handoff.
+// The prompt for one agent run: the brief, the relay rule whenever a ceiling is set, and the handoff.
 export function lanePrompt(
   brief: string,
   relay: { ceiling: number; index: number; maxRelays: number; handoff?: string } | undefined
 ): string {
   let prompt = brief
-  if (relay && relay.index < relay.maxRelays) prompt += relayRule(relay.ceiling)
+  if (relay) prompt += relayRule(relay.ceiling, relay.index >= relay.maxRelays)
   if (relay && relay.index > 0) prompt += relaySection(relay.index, relay.maxRelays, relay.handoff)
   // CLIs read a prompt that starts with - as an option, so a brief with frontmatter would fail.
   return prompt.startsWith('-') ? `\n${prompt}` : prompt
@@ -256,6 +269,7 @@ export async function runLane(options: LaneOptions, signal?: AbortSignal): Promi
 
   const config = await loadConfig(worktree)
   const harness = options.harness ?? config.harness
+  const keepMcp = options.keepMcp || config.keepMcp
   const definition = harnessRegistry[harness]
   let effort = options.effort
   if (effort !== undefined && !definition.supportsEffort) {
@@ -279,6 +293,7 @@ export async function runLane(options: LaneOptions, signal?: AbortSignal): Promi
   const runs: LaneRun[] = []
   let live: TurnProgress | undefined
   let lastWrite = 0
+  let stoppedAtCeiling: 'handoff' | 'stopped' | undefined
   function laneUsage(running: boolean): LaneUsage {
     const done = runs.flatMap((run) => (run.usage ? [run.usage] : []))
     const total = sumUsage(live ? [...done, live.usage] : done)
@@ -287,7 +302,9 @@ export async function runLane(options: LaneOptions, signal?: AbortSignal): Promi
     const known = <T>(values: (T | null)[]) => values.filter((value): value is T => value !== null)
     const turns = known(turnCounts).length ? known(turnCounts).reduce((a, b) => a + b, 0) : null
     const peakContext = known(peaks).length ? Math.max(...known(peaks)) : null
-    const relays = runs.filter((run) => run.ended === 'relay' || run.ended === 'stopped').length
+    const relays = runs
+      .slice(0, options.maxRelays)
+      .filter((run) => run.ended === 'relay' || run.ended === 'stopped').length
     return {
       running,
       harness,
@@ -299,6 +316,7 @@ export async function runLane(options: LaneOptions, signal?: AbortSignal): Promi
       contextCeiling: ceiling ?? null,
       relays,
       maxRelays: options.maxRelays,
+      stoppedAtCeiling: stoppedAtCeiling ?? null,
       runs,
       summary: usageSummary({ ...total, turns, peakContext, relays }),
       updatedAt: new Date().toISOString()
@@ -320,10 +338,9 @@ export async function runLane(options: LaneOptions, signal?: AbortSignal): Promi
   let handoff: string | undefined
   try {
     for (let index = 0; ; index++) {
+      const finalRun = index >= options.maxRelays
       const signalFile =
-        relayFolder !== undefined && index < options.maxRelays
-          ? join(relayFolder, `relay-${index}.json`)
-          : undefined
+        relayFolder !== undefined ? join(relayFolder, `relay-${index}.json`) : undefined
       const stop = new AbortController()
       let askedAtTurn: number | undefined
       live = undefined
@@ -341,6 +358,7 @@ export async function runLane(options: LaneOptions, signal?: AbortSignal): Promi
         watchdogMinutes: options.watchdogMinutes,
         signal: AbortSignal.any([timeout, stop.signal, ...(signal ? [signal] : [])]),
         relaySignalFile: signalFile,
+        keepMcp,
         onTurn(progress) {
           live = progress
           if (
@@ -350,7 +368,9 @@ export async function runLane(options: LaneOptions, signal?: AbortSignal): Promi
             progress.context > ceiling
           ) {
             askedAtTurn = progress.turns
-            const reason = `SIMMER RELAY: your context is ${progress.context} tokens, past the ceiling of ${ceiling}. Follow the relay rule in your brief now.`
+            const reason = finalRun
+              ? `SIMMER RELAY: your context is ${progress.context} tokens, past the ceiling of ${ceiling}. This is the final relay; follow the relay rule in your brief now to commit finished work, write a handoff, and stop.`
+              : `SIMMER RELAY: your context is ${progress.context} tokens, past the ceiling of ${ceiling}. Follow the relay rule in your brief now.`
             writeAtomic(signalFile, JSON.stringify({ decision: 'block', reason }))
             process.stderr.write(
               `simmer lane: context ${progress.context} passed the ceiling ${ceiling}; asked for a relay handoff\n`
@@ -395,8 +415,26 @@ export async function runLane(options: LaneOptions, signal?: AbortSignal): Promi
         peakContext: result.peakContext ?? null,
         usage: result.usage ?? null
       })
+      if (ended !== 'relay' && ended !== 'stopped') {
+        writeUsage(true)
+        break
+      }
+      if (finalRun) {
+        stoppedAtCeiling = ended === 'relay' ? 'handoff' : 'stopped'
+        writeUsage(true)
+        process.stderr.write(
+          ended === 'relay'
+            ? `simmer lane: relay cap (${options.maxRelays}) reached at context ceiling ${ceiling}; stopping cleanly after final handoff\n`
+            : `simmer lane: relay cap (${options.maxRelays}) reached at context ceiling ${ceiling}; stopped final agent after ${RELAY_GRACE_TURNS} grace turns\n`
+        )
+        event('relay-cap-reached', {
+          relays: options.maxRelays,
+          ended,
+          turns: result.turns ?? null
+        })
+        break
+      }
       writeUsage(true)
-      if (ended !== 'relay' && ended !== 'stopped') break
       handoff = nextHandoff
       process.stderr.write(
         `simmer lane: relay ${index + 1} of at most ${options.maxRelays}: starting a fresh agent\n`
@@ -411,25 +449,29 @@ export async function runLane(options: LaneOptions, signal?: AbortSignal): Promi
     ? [124, `timed out after ${options.timeoutMinutes} minutes`]
     : result.killedByWatchdog
       ? [125, `watchdog killed ${harness} after ${options.watchdogMinutes} silent minutes`]
-      : result.exitCode !== 0
-        ? [result.exitCode, `${harness} exited ${result.exitCode}`]
-        : [0, undefined]
+      : stoppedAtCeiling !== undefined
+        ? [0, undefined]
+        : result.exitCode !== 0
+          ? [result.exitCode, `${harness} exited ${result.exitCode}`]
+          : [0, undefined]
 
   const totals = laneUsage(false)
   let finalMessage = result.finalMessage
-  if (totals.relays > 0) {
-    const capped =
-      totals.relays >= options.maxRelays
-        ? ' That is the cap, so the last agent ran without a ceiling.'
-        : ''
-    finalMessage += `\n\n---\nsimmer lane: this run used ${totals.relays} relay(s) at a context ceiling of ${ceiling} tokens (at most ${options.maxRelays}).${capped}`
+  if (stoppedAtCeiling !== undefined) {
+    const how =
+      stoppedAtCeiling === 'handoff'
+        ? 'the final agent stopped cleanly with a handoff'
+        : `simmer stopped the final agent after ${RELAY_GRACE_TURNS} grace turns without a handoff`
+    finalMessage += `\n\n---\nsimmer lane: reached the relay cap (${options.maxRelays}) at a context ceiling of ${ceiling} tokens (used ${totals.relays} relay(s)); ${how}.`
+  } else if (totals.relays > 0) {
+    finalMessage += `\n\n---\nsimmer lane: this run used ${totals.relays} relay(s) at a context ceiling of ${ceiling} tokens (at most ${options.maxRelays}).`
   }
   if (options.out !== undefined) await writeFile(options.out, finalMessage)
   writeUsage(false)
   const reported = runs.some((run) => run.usage !== null)
   if (options.json) {
     event('done', {
-      outcome: reason ?? 'passed',
+      outcome: reason ?? (stoppedAtCeiling ? 'ceiling-cap' : 'passed'),
       exitCode,
       harness,
       durationMs: Date.now() - start,
@@ -444,6 +486,7 @@ export async function runLane(options: LaneOptions, signal?: AbortSignal): Promi
       turns: totals.turns,
       peakContext: totals.peakContext,
       relays: totals.relays,
+      stoppedAtCeiling: totals.stoppedAtCeiling,
       finalMessage
     })
   } else if (finalMessage !== '') {
