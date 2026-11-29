@@ -65,7 +65,7 @@ If none hold — single-file fix, mechanical change, behavior fully pinned down 
 - **Evidence-only** — for plan-free mechanical work whose outcome direct evidence already proves (a translation diff, a green test run, research findings posted to the bead): no reviewer agent; cite the evidence in your report instead. Never for logic changes.
 - **Self-review** — for a logic change that meets all three: it is small (one file, one concern), it has **no sibling path** it parallels, and it is fully covered by a test the same change adds, which you watched fail before the fix and pass after. You run step 4's checklist yourself over `git diff HEAD`; no reviewer agent. State the three conditions in your report. The moment a parallel path exists, this tier is off.
 - **Baseline** — one reviewer agent over the diff. Right for small, single-concern changes that miss any self-review condition.
-- **+ Design review** — the diff touches UI (components, styles, layout, user-facing pages): add a reviewer that loads the `ui-ux-pro-max` skill first and audits the implementation against it — visual hierarchy, spacing, interaction states, accessibility, responsiveness, consistency with the product's existing style.
+- **+ Design review** — the diff touches UI (components, styles, layout, user-facing pages): add a reviewer that audits the UI against the project's own design docs, theme tokens, and surrounding screens, plus interactive, loading, empty, and error states, accessibility, and responsiveness (load `working-on-design` only when deeper UI or motion layers apply).
 - **Fan-out** — the implementation is big (many files, several distinct concerns, new subsystem): partition it by its actual structure — core logic, error/edge paths, data layer, tests, UI — and dispatch one skeptical reviewer per part, in parallel. Each owns its part fully; at least one must run the omission/parity pass described in step 4.
 
 **4. Does the change need integrated QA?** Reading a diff proves the code says what you meant. It does not prove the app still works. Run integrated QA (step 4.5) when both of these hold:
@@ -111,6 +111,8 @@ Otherwise, read enough context to write a self-contained plan:
 
 Investigate until the plan is defensible, then stop — don't keep gathering context to re-derive what project context already establishes.
 
+**Initial planning with `best-effort` (once, when warranted).** When the task introduces a new capability with open design choices or references external approaches (for example, "support X similarly to A and B"), run the `best-effort` skill's research and design-comparison stages (Steps 1 to 3) once before composing the plan to research those references and potentially better options. Skip `best-effort` for bounded bug fixes ("fix X"), mechanical changes, or settled designs, and never re-run it after the plan converges.
+
 Share the plan with the user as a short markdown block before dispatching agents, ending with the four routing decisions and their one-line justifications. Don't ask for approval — the act of `/cook-it` is the approval. The plan and routing are shown so the user can interrupt if they spot something off.
 
 ### 2. Critique the plan (when it warrants it)
@@ -154,7 +156,7 @@ Every reviewer must:
 
 Shape-specific briefs:
 
-- **Design reviewer** (UI changes): first invoke the `ui-ux-pro-max` skill (or read its SKILL.md), then audit the implemented UI against it — hierarchy, spacing, typography, interaction states, accessibility, responsive behavior, and consistency with the surrounding product. Verdict on the same APPROVE/BLOCK scale; a UI that works but reads as templated or inconsistent is APPROVE-WITH-NITS at best.
+- **Design reviewer** (UI changes): read the project's own design docs, theme tokens, and surrounding screens first (load `working-on-design` only when deeper UI or motion layers apply), then audit the diff for consistency with the product, hierarchy, spacing, typography, interactive, loading, empty, and error states, accessibility, and responsiveness. Verdict on the same APPROVE/BLOCK scale; a UI that works but reads as inconsistent or misses states is APPROVE-WITH-NITS at best.
 - **Fan-out reviewers** (big implementations): each gets one named part of the change and explicit instructions to be skeptical about _that part specifically_ — assume the implementer got it subtly wrong and try to prove it. Tell each reviewer what the other parts are so it flags cross-part gaps ("the error path in my part assumes the data layer validated X — did it?") instead of assuming someone else covers them. Dispatch them in parallel; they're independent reads.
 
 Merge the verdicts: dedupe overlapping findings, drop nits you can defend ignoring (say why), and treat any single BLOCK as a BLOCK.
@@ -306,7 +308,7 @@ Each agent prompt must be self-contained: it doesn't see the prior conversation.
 /cook-it add the export button to the reports page
 ```
 
-→ Plan is simple → skip plan critique. Diff touches UI → baseline reviewer plus a design reviewer briefed on `ui-ux-pro-max`. User-visible surface plus a repo QA rule → run integrated QA: a tester drives "open the reports page, click Export, confirm the file downloads" on desktop and at a phone viewport, and reports PASS. Gate, commit, push.
+→ Plan is simple → skip plan critique. Diff touches UI → baseline reviewer plus a design reviewer auditing against the project's design tokens and UX floor. User-visible surface plus a repo QA rule → run integrated QA: a tester drives "open the reports page, click Export, confirm the file downloads" on desktop and at a phone viewport, and reports PASS. Gate, commit, push.
 
 ```
 /cook-it add the `archivedAt` field to the order schema
