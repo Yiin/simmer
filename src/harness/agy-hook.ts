@@ -17,6 +17,10 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 export const STOP_MARKER = 'stopped'
+export const ROOT_CONVERSATION_FILE = 'root-conversation.txt'
+export const SUBAGENTS_FILE = 'subagents.jsonl'
+export const RELAY_STATE_FILE = 'relay-state.json'
+export const RELAY_TOOL_GRACE = 3
 const TARGET_LIMIT = 200
 
 export type ToolAttribution = {
@@ -268,8 +272,113 @@ function loadRecordedTools(
   return map
 }
 
-export function preTool(payload: Record<string, unknown>, hooks: ClaudeHooks, stateDir?: string) {
+function trackConversation(
+  stateDir: string,
+  payload: Record<string, unknown>,
+  pinIfUnset: boolean
+): boolean {
+  const id =
+    typeof payload.conversationId === 'string' && payload.conversationId !== ''
+      ? payload.conversationId
+      : undefined
+  if (id === undefined) return true
+  const rootFile = join(stateDir, ROOT_CONVERSATION_FILE)
+  if (!existsSync(rootFile) && pinIfUnset) {
+    try {
+      writeFileSync(rootFile, `${id}\n`, { flag: 'wx' })
+    } catch {}
+  }
+  if (!existsSync(rootFile)) return true
+  const rootId = readFileSync(rootFile, 'utf8').trim()
+  if (id !== rootId) {
+    const transcript = typeof payload.transcriptPath === 'string' ? payload.transcriptPath : ''
+    if (transcript !== '') {
+      try {
+        appendFileSync(
+          join(stateDir, SUBAGENTS_FILE),
+          `${JSON.stringify({ conversationId: id, transcriptPath: transcript })}\n`
+        )
+      } catch {}
+    }
+    return false
+  }
+  return true
+}
+
+function allowedDuringRelay(toolCall: Record<string, unknown>): boolean {
+  const name = typeof toolCall.name === 'string' ? toolCall.name : ''
+  if (
+    name === 'write_file' ||
+    name === 'write_to_file' ||
+    name === 'edit_file' ||
+    name === 'replace_file_content' ||
+    name === 'multi_replace_file_content'
+  ) {
+    return true
+  }
+  if (name !== 'run_command') return false
+  const cmd = String(record(toolCall.args).CommandLine ?? '').trim()
+  return /^(git\s+(status|diff|log|add|commit)\b|cat\s*>>|printf\b|echo\b)/.test(cmd)
+}
+
+function subagentGuard(
+  toolCall: Record<string, unknown>,
+  env: NodeJS.ProcessEnv
+): { decision: 'deny'; reason: string } | undefined {
+  if (env.SIMMER_ALLOW_HEAVY_SUBAGENTS === '1') return undefined
+  const name = typeof toolCall.name === 'string' ? toolCall.name : ''
+  if (name === 'swarm' || name === 'run_workflow') {
+    return {
+      decision: 'deny',
+      reason: `simmer agy: ${name} is disabled in headless lane runs to prevent uncounted quota burn; execute the brief directly.`
+    }
+  }
+  if (name !== 'invoke_subagent') return undefined
+  const args = record(toolCall.args)
+  const typeName = String(args.TypeName ?? '')
+  const model = String(args.Model ?? 'inherit')
+  if (typeName === 'self') {
+    return {
+      decision: 'deny',
+      reason:
+        'simmer agy: self subagents are disabled in headless lanes; edit directly in this session or use research with Model: "flash".'
+    }
+  }
+  if (model === '' || model === 'inherit' || model === 'pro') {
+    return {
+      decision: 'deny',
+      reason:
+        'simmer agy: pass Model: "flash" or "flash_lite" on invoke_subagent in headless lanes so read-only lookups do not burn main-model quota.'
+    }
+  }
+  return undefined
+}
+
+export function preTool(
+  payload: Record<string, unknown>,
+  hooks: ClaudeHooks,
+  stateDir?: string,
+  env: NodeJS.ProcessEnv = process.env
+) {
   const toolCall = record(payload.toolCall)
+  const deniedSubagent = subagentGuard(toolCall, env)
+  if (deniedSubagent) return deniedSubagent
+  if (stateDir !== undefined) {
+    const isRoot = trackConversation(stateDir, payload, false)
+    const relayStateFile = join(stateDir, RELAY_STATE_FILE)
+    if (isRoot && existsSync(relayStateFile)) {
+      try {
+        const relayTurns = Number(record(JSON.parse(readFileSync(relayStateFile, 'utf8'))).turns)
+        if (relayTurns >= RELAY_TOOL_GRACE && !allowedDuringRelay(toolCall)) {
+          return {
+            decision: 'deny',
+            reason:
+              'SIMMER RELAY: context ceiling passed; stop running new tools, commit finished work, and end your reply with RELAY-HANDOFF now.'
+          }
+        }
+      } catch {}
+    }
+  }
   const tool = claudeTool(toolCall)
   const input = { ...common(payload), hook_event_name: 'PreToolUse', ...tool }
   for (const group of hooks.PreToolUse) {
@@ -348,8 +457,9 @@ function newSteps(
   return { steps, offset: end }
 }
 
-function stop(stateDir: string, reason: string) {
+function stop(stateDir: string, reason: string, key?: string) {
   writeFileSync(join(stateDir, STOP_MARKER), `${reason}\n`)
+  if (key !== undefined) writeFileSync(join(stateDir, `${STOP_MARKER}-${key}`), `${reason}\n`)
   return {
     injectSteps: [{ errorMessage: { userMessage: `simmer agy guard: ${reason}` } }],
     terminationBehavior: 'terminate'
@@ -388,13 +498,21 @@ export function preInvocation(
   stateDir: string,
   env: NodeJS.ProcessEnv = process.env
 ) {
+  const key = conversationKey(payload)
+  // Short-circuit repeat PreInvocation calls on an already-stopped conversation without injecting
+  // duplicate ERROR_MESSAGE steps into agy's SQLite database.
+  if (existsSync(join(stateDir, `${STOP_MARKER}-${key}`))) {
+    return { terminationBehavior: 'terminate' }
+  }
+  const isRoot = trackConversation(stateDir, payload, true)
   const transcript = typeof payload.transcriptPath === 'string' ? payload.transcriptPath : ''
   // The harness reads per-call usage from this transcript; ACP reports only totals.
   if (transcript !== '') writeFileSync(transcriptFile(stateDir, payload.conversationId), transcript)
   if (hooks.PostToolUse.length && transcript !== '' && existsSync(transcript)) {
-    const offsetFile = join(stateDir, `offset-${conversationKey(payload)}`)
+    const offsetFile = join(stateDir, `offset-${key}`)
     const recordedTools = loadRecordedTools(stateDir, payload)
     const { steps, offset } = newSteps(transcript, offsetFile, recordedTools)
+    writeFileSync(offsetFile, String(offset))
     for (const step of steps) {
       const input = {
         ...common(payload),
@@ -415,19 +533,31 @@ export function preInvocation(
             stateDir,
             verdict.rewrite
               ? `${hook.command} found text in a tool result that it would remove (${source}); agy cannot remove it, so the run stops before the model reads it`
-              : `${verdict.reason} (${source})`
+              : `${verdict.reason} (${source})`,
+            key
           )
         }
       }
     }
-    writeFileSync(offsetFile, String(offset))
   }
+  const relayStateFile = join(stateDir, RELAY_STATE_FILE)
   const relay = env.SIMMER_RELAY_FILE
-  if (relay && existsSync(relay)) {
+  if (isRoot && relay && existsSync(relay)) {
     try {
       renameSync(relay, `${relay}.sent`)
       const reason = record(JSON.parse(readFileSync(`${relay}.sent`, 'utf8'))).reason
-      if (typeof reason === 'string') {
+      if (typeof reason === 'string' && reason !== '') {
+        writeFileSync(relayStateFile, JSON.stringify({ turns: 1, reason }))
+        return { injectSteps: [{ systemMessage: { systemMessage: reason } }] }
+      }
+    } catch {}
+  } else if (isRoot && existsSync(relayStateFile)) {
+    try {
+      const prev = record(JSON.parse(readFileSync(relayStateFile, 'utf8')))
+      const reason = typeof prev.reason === 'string' ? prev.reason : ''
+      const turns = (typeof prev.turns === 'number' ? prev.turns : 1) + 1
+      writeFileSync(relayStateFile, JSON.stringify({ turns, reason }))
+      if (reason !== '') {
         return { injectSteps: [{ systemMessage: { systemMessage: reason } }] }
       }
     } catch {}

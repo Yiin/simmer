@@ -179,7 +179,9 @@ function compact(value: number): string {
 export function usageSummary(
   value: Usage & { turns: number | null; peakContext: number | null; relays: number }
 ): string {
+  const coldInput = value.inputTokens + value.cacheWriteTokens
   return [
+    ...(coldInput >= 1000 ? [`in=${compact(coldInput)}`] : []),
     `out=${compact(value.outputTokens)}`,
     `cr=${compact(value.cacheReadTokens)}`,
     ...(value.turns === null ? [] : [`turns=${value.turns}`]),

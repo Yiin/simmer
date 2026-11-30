@@ -256,7 +256,7 @@ export async function runProcess(
   command: string[],
   options: RunOptions,
   parse: ((event: Record<string, unknown>) => StreamEvent | StreamEvent[]) | 'text',
-  stderr: 'ignore' | 'inherit' = 'ignore',
+  stderr: 'ignore' | 'inherit' | ((chunk: string) => void) = 'ignore',
   // Gets the worker's stdin, for a harness that talks to its CLI (agy acp). Without it stdin is closed.
   input?: (stdin: Writable) => void
 ): Promise<HarnessResult> {
@@ -284,8 +284,16 @@ export async function runProcess(
   // Without input the worker reads end of file at once, as from /dev/null.
   if (input) input(worker.stdin)
   else worker.stdin.end()
-  if (stderr === 'inherit') worker.stderr.on('data', (chunk: Buffer) => process.stderr.write(chunk))
-  else worker.stderr.resume()
+  if (stderr === 'inherit') {
+    worker.stderr.on('data', (chunk: Buffer) => process.stderr.write(chunk))
+  } else if (typeof stderr === 'function') {
+    worker.stderr.on('data', (chunk: Buffer) => {
+      process.stderr.write(chunk)
+      stderr(chunk.toString('utf8'))
+    })
+  } else {
+    worker.stderr.resume()
+  }
   const watchdogMilliseconds = options.watchdogMinutes * 60000
   function abort() {
     if (!closed && worker.pid) {

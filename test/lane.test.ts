@@ -405,6 +405,17 @@ test('usageSummary is the compact ledger string', () => {
       relays: 0
     })
   ).toBe('out=950 cr=2.3M relays=0')
+  expect(
+    usageSummary({
+      inputTokens: 629_000,
+      outputTokens: 42_000,
+      cacheReadTokens: 6_990_000,
+      cacheWriteTokens: 0,
+      turns: 68,
+      peakContext: 210_000,
+      relays: 2
+    })
+  ).toBe('in=629k out=42k cr=7.0M turns=68 peak=210k relays=2')
 })
 
 test('--usage-out writes turns, peak context, and the ledger summary', () => {

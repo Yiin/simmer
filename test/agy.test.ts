@@ -1,7 +1,15 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { agyHooks, agyMessage, agyModel, agyRequests, run } from '../src/harness/agy'
+import {
+  agyHooks,
+  agyMessage,
+  agyModel,
+  agyRequests,
+  parseQuotaReset,
+  QUOTA_WAIT_EXIT,
+  run
+} from '../src/harness/agy'
 import { claudeTool, runClaudeHook } from '../src/harness/agy-hook'
 import { fakeAcp } from './fake-agy-acp'
 
@@ -105,7 +113,10 @@ function runAgy(binary: string, extra: Partial<Parameters<typeof run>[0]> = {}) 
     binary,
     watchdogMinutes: 1,
     watchdogIntervalMs: 20,
-    env: { SIMMER_CLAUDE_SETTINGS: settings },
+    env: {
+      SIMMER_CLAUDE_SETTINGS: settings,
+      SIMMER_AGY_QUOTA_FILE: join(directory, 'agy-quota.json')
+    },
     ...extra
   })
 }
@@ -206,6 +217,7 @@ test('agy acp requests get answers: permissions are approved, other methods refu
     requests: [],
     send: (message: unknown) => sent.push(message),
     end: () => {},
+    log: () => {},
     stateDir: directory
   }
   agyMessage(
@@ -300,41 +312,70 @@ test('the PreToolUse bridge runs the Claude guard hooks on agy tool calls', () =
   expect(broken.decision).toBe('deny')
 })
 
-test('the PreInvocation bridge stops the run before the model reads a secret, and relays once', () => {
+test('the PreInvocation bridge stops once without duplicate error steps, pins relays to root, and caps ignored relays', () => {
   const state = join(directory, 'state')
   mkdirSync(state)
-  const command = agyHooks(hookScript, state)['simmer-guard'].PreInvocation[0]?.command ?? ''
+  const hooks = agyHooks(hookScript, state)['simmer-guard']
+  const preToolCmd = hooks.PreToolUse[0]?.hooks[0]?.command ?? ''
+  const command = hooks.PreInvocation[0]?.command ?? ''
   const transcript = join(directory, 'transcript.jsonl')
+  const subTranscript = join(directory, 'sub-transcript.jsonl')
   const relay = join(directory, 'relay.json')
   const step = (index: number, type: string, content: string) =>
     `${JSON.stringify({ step_index: String(index), type, content })}\n`
-  const invoke = () =>
+  const invoke = (conversationId = 'c-1', transcriptPath = transcript) =>
     runHook(
       command,
-      { hookEventName: 'PreInvocation', conversationId: 'c-1', transcriptPath: transcript },
+      { hookEventName: 'PreInvocation', conversationId, transcriptPath },
       { SIMMER_RELAY_FILE: relay }
     )
   writeFileSync(
     transcript,
     step(0, 'USER_INPUT', 'brief with TEST-CANARY') + step(1, 'GENERIC', 'ok')
   )
-  expect(invoke()).toEqual({})
+  writeFileSync(subTranscript, step(0, 'GENERIC', 'sub ok'))
+  expect(invoke('c-1')).toEqual({})
   expect(readFileSync(join(state, 'offset-c-1'), 'utf8')).not.toBe('0')
 
   writeFileSync(relay, JSON.stringify({ decision: 'block', reason: 'SIMMER RELAY: hand off' }))
-  expect(invoke()).toEqual({
+  // A subagent PreInvocation does not steal the root conversation's relay file.
+  expect(invoke('c-sub', subTranscript)).toEqual({})
+  expect(existsSync(relay)).toBe(true)
+
+  // Root receives the relay and keeps getting reminded on subsequent turns until it stops.
+  expect(invoke('c-1')).toEqual({
     injectSteps: [{ systemMessage: { systemMessage: 'SIMMER RELAY: hand off' } }]
   })
-  expect(invoke()).toEqual({})
+  expect(invoke('c-1')).toEqual({
+    injectSteps: [{ systemMessage: { systemMessage: 'SIMMER RELAY: hand off' } }]
+  })
+  expect(invoke('c-1')).toEqual({
+    injectSteps: [{ systemMessage: { systemMessage: 'SIMMER RELAY: hand off' } }]
+  })
+
+  // Past RELAY_TOOL_GRACE (3), non-handoff root tools are denied while git commit/status stay allowed.
+  const tool = (name: string, args: Record<string, unknown>) =>
+    runHook(
+      preToolCmd,
+      { hookEventName: 'PreToolUse', conversationId: 'c-1', toolCall: { name, args } },
+      { SIMMER_AGY_CWD: directory }
+    )
+  expect(tool('read_file', { Path: '/repo/more.ts' }).decision).toBe('deny')
+  expect(tool('run_command', { CommandLine: 'git status -sb' }).decision).toBe('allow')
 
   writeFileSync(
     transcript,
     `${readFileSync(transcript, 'utf8')}${step(2, 'GENERIC', 'TEST-CANARY')}`
   )
-  const stopped = invoke()
+  const stopped = invoke('c-1')
   expect(stopped.terminationBehavior).toBe('terminate')
+  expect(stopped.injectSteps).toHaveLength(1)
   expect(existsSync(join(state, 'stopped'))).toBe(true)
   expect(readFileSync(join(state, 'stopped'), 'utf8')).not.toContain('TEST-CANARY')
+
+  // Repeat PreInvocation calls on an already-stopped conversation terminate cleanly with 0 injected error steps.
+  const repeat = invoke('c-1')
+  expect(repeat).toEqual({ terminationBehavior: 'terminate' })
 })
 
 test('PreInvocation guard logs triggering tool name and file path or command without leaking output', () => {
@@ -473,4 +514,111 @@ test('a hook with onFailure block blocks the tool when it fails', () => {
   expect(runClaudeHook(failing, {}).block).toBe(true)
   expect(runClaudeHook({ ...failing, blockOnFailure: false }, {}).block).toBe(false)
   expect(runClaudeHook({ command: 'true', timeout: 5, blockOnFailure: true }, {}).block).toBe(false)
+})
+
+test('agy guards subagents, sums child usage, and gates 429 quota windows', async () => {
+  const state = join(directory, 'sub-state')
+  mkdirSync(state)
+  const preToolCmd =
+    agyHooks(hookScript, state)['simmer-guard'].PreToolUse[0]?.hooks[0]?.command ?? ''
+  const callTool = (name: string, args: Record<string, unknown>) =>
+    runHook(
+      preToolCmd,
+      { hookEventName: 'PreToolUse', toolCall: { name, args } },
+      { SIMMER_AGY_CWD: directory }
+    )
+  expect(callTool('swarm', { action: 'add' }).decision).toBe('deny')
+  expect(callTool('run_workflow', { Script: 'x' }).decision).toBe('deny')
+  expect(callTool('invoke_subagent', { TypeName: 'self', Role: 'w', Prompt: 'p' }).decision).toBe(
+    'deny'
+  )
+  expect(
+    callTool('invoke_subagent', { TypeName: 'research', Role: 'r', Prompt: 'p' }).decision
+  ).toBe('deny')
+  expect(
+    callTool('invoke_subagent', {
+      TypeName: 'research',
+      Model: 'flash',
+      Role: 'r',
+      Prompt: 'p'
+    }).decision
+  ).toBe('allow')
+
+  // Child subagent transcript tokens sum into result.usage.
+  const childTranscript = join(directory, 'child-transcript.jsonl')
+  writeFileSync(
+    childTranscript,
+    `${[
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        input_tokens: 4000,
+        output_tokens: 200,
+        cache_read_tokens: 10000,
+        thinking_tokens: 50
+      }),
+      // Duplicate step_index is ignored.
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        input_tokens: 4000,
+        output_tokens: 200,
+        cache_read_tokens: 10000
+      })
+    ].join('\n')}\n`
+  )
+  const withSub = fakeAgy(
+    `writeFileSync(hookDir + '/state/subagents.jsonl', JSON.stringify({ conversationId: 'sub-1', transcriptPath: ${JSON.stringify(childTranscript)} }) + '\\n')
+${replay}`
+  )
+  const subRes = await runAgy(withSub, { model: 'gemini-4-neon-high' })
+  expect(subRes.usage).toEqual({
+    inputTokens: 23903,
+    outputTokens: 356,
+    cacheReadTokens: 36655,
+    cacheWriteTokens: 0,
+    thinkingTokens: 50
+  })
+
+  // 429 quota parsing and pre-launch circuit breaker.
+  expect(
+    parseQuotaReset(
+      'RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 1h2m3s.',
+      1000
+    )
+  ).toEqual({
+    pool: 'individual',
+    resetAtMs: 1000 + (3600 + 120 + 3) * 1000,
+    message: 'Individual quota reached. Resets in 1h2m3s'
+  })
+  const quotaFile = join(directory, 'quota.json')
+  const exhausted = fakeAgy(
+    `process.stderr.write('Third-party quota reached. Please switch to Gemini models. Resets in 30m0s.\\n'); process.exit(3)`
+  )
+  const hit = await runAgy(exhausted, {
+    model: 'claude-opus-5-5-high',
+    env: { SIMMER_CLAUDE_SETTINGS: settings, SIMMER_AGY_QUOTA_FILE: quotaFile }
+  })
+  expect(hit.exitCode).toBe(3)
+  // Subsequent third-party launch refuses immediately with 76, while Gemini pool still runs.
+  const okBin = fakeAgy(replay)
+  const blocked = await runAgy(okBin, {
+    model: 'claude-opus-5-5-high',
+    env: { SIMMER_CLAUDE_SETTINGS: settings, SIMMER_AGY_QUOTA_FILE: quotaFile }
+  })
+  expect(blocked.exitCode).toBe(QUOTA_WAIT_EXIT)
+  const geminiOk = await runAgy(okBin, {
+    model: 'gemini-4-neon-high',
+    env: { SIMMER_CLAUDE_SETTINGS: settings, SIMMER_AGY_QUOTA_FILE: quotaFile }
+  })
+  expect(geminiOk.exitCode).toBe(0)
+  // Over ACP the quota message can also arrive as agent text.
+  const textFile = join(directory, 'quota-text.json')
+  const said = fakeAgy(`serve(async (text, session) => {
+  update(session, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Individual quota reached. Resets in 5m0s.' } })
+  return { stopReason: 'refusal' }
+})`)
+  const quotaEnv = { SIMMER_CLAUDE_SETTINGS: settings, SIMMER_AGY_QUOTA_FILE: textFile }
+  expect((await runAgy(said, { env: quotaEnv })).exitCode).toBe(1)
+  expect((await runAgy(okBin, { env: quotaEnv })).exitCode).toBe(QUOTA_WAIT_EXIT)
 })

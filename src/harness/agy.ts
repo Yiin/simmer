@@ -1,9 +1,9 @@
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { homedir, tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
 import type { Writable } from 'node:stream'
-import { claudeHooks, STOP_MARKER, transcriptFile } from './agy-hook'
+import { claudeHooks, STOP_MARKER, SUBAGENTS_FILE, transcriptFile } from './agy-hook'
 import {
   contextSize,
   type HarnessResult,
@@ -11,13 +11,131 @@ import {
   record,
   runProcess,
   type StreamEvent,
+  sumUsage,
+  type Usage,
   usage,
   workerPrompt
 } from './process'
 
+export const QUOTA_WAIT_EXIT = 76
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
 const HOOK_STOPPED_EXIT = 75
 const NO_GUARDS_EXIT = 78
+
+export type QuotaPool = 'individual' | 'thirdParty'
+
+export function isThirdPartyAgyModel(model: string | undefined): boolean {
+  return model !== undefined && /^(claude|gpt|o\d)/i.test(model)
+}
+
+export function agyQuotaFile(env: NodeJS.ProcessEnv = process.env): string {
+  return (
+    env.SIMMER_AGY_QUOTA_FILE ??
+    join(env.HOME ?? homedir(), '.local', 'state', 'simmer', 'agy-quota.json')
+  )
+}
+
+export function parseQuotaReset(
+  text: string,
+  nowMs = Date.now()
+): { pool: QuotaPool; resetAtMs: number; message: string } | undefined {
+  const match =
+    /(Individual|Third-party) quota reached[^\n]*?Resets in ((?:\d+h)?(?:\d+m)?(?:\d+(?:\.\d+)?s)?)/i.exec(
+      text
+    )
+  if (!match) return undefined
+  const kind = match[1] ?? ''
+  const raw = match[2] ?? ''
+  if (raw === '') return undefined
+  const hours = Number(/(\d+)h/i.exec(raw)?.[1] ?? 0)
+  const minutes = Number(/(\d+)m/i.exec(raw)?.[1] ?? 0)
+  const seconds = Number(/(\d+(?:\.\d+)?)s/i.exec(raw)?.[1] ?? 0)
+  const durationMs = (hours * 3600 + minutes * 60 + seconds) * 1000
+  if (!Number.isFinite(durationMs) || durationMs <= 0) return undefined
+  return {
+    pool: kind.toLowerCase().startsWith('third') ? 'thirdParty' : 'individual',
+    resetAtMs: nowMs + Math.ceil(durationMs),
+    message: match[0].trim()
+  }
+}
+
+function activeQuotaGate(
+  model: string | undefined,
+  env: NodeJS.ProcessEnv
+): { pool: QuotaPool; resetAtMs: number; message: string } | undefined {
+  if ((env.SIMMER_IGNORE_QUOTA ?? process.env.SIMMER_IGNORE_QUOTA) === '1') return undefined
+  const file = agyQuotaFile({ ...process.env, ...env })
+  if (!existsSync(file)) return undefined
+  try {
+    const data = record(JSON.parse(readFileSync(file, 'utf8')))
+    const pool: QuotaPool = isThirdPartyAgyModel(model) ? 'thirdParty' : 'individual'
+    const entry = record(data[pool])
+    const resetAtMs = typeof entry.resetAtMs === 'number' ? entry.resetAtMs : 0
+    if (resetAtMs > Date.now()) {
+      return {
+        pool,
+        resetAtMs,
+        message: typeof entry.message === 'string' ? entry.message : 'quota reached'
+      }
+    }
+  } catch {}
+  return undefined
+}
+
+function recordQuotaGate(
+  quota: { pool: QuotaPool; resetAtMs: number; message: string },
+  env: NodeJS.ProcessEnv
+) {
+  const file = agyQuotaFile({ ...process.env, ...env })
+  try {
+    mkdirSync(dirname(file), { recursive: true })
+    let current: Record<string, unknown> = {}
+    if (existsSync(file)) {
+      try {
+        current = record(JSON.parse(readFileSync(file, 'utf8')))
+      } catch {}
+    }
+    current[quota.pool] = { resetAtMs: quota.resetAtMs, message: quota.message }
+    writeFileSync(file, `${JSON.stringify(current, null, 2)}\n`)
+  } catch {}
+}
+
+function subagentUsage(stateDir: string): Usage | undefined {
+  const file = join(stateDir, SUBAGENTS_FILE)
+  if (!existsSync(file)) return undefined
+  const transcripts = new Set<string>()
+  for (const line of readFileSync(file, 'utf8').split('\n')) {
+    if (line === '') continue
+    try {
+      const path = record(JSON.parse(line)).transcriptPath
+      if (typeof path === 'string' && existsSync(path)) transcripts.add(path)
+    } catch {}
+  }
+  if (!transcripts.size) return undefined
+  const calls: Usage[] = []
+  for (const transcript of transcripts) {
+    const seen = new Set<string>()
+    try {
+      let fallback = 0
+      for (const line of readFileSync(transcript, 'utf8').split('\n')) {
+        if (line === '') continue
+        try {
+          const step = record(JSON.parse(line))
+          if (step.type !== 'PLANNER_RESPONSE') continue
+          const key =
+            step.step_index !== undefined ? String(step.step_index) : `idx-${String(fallback++)}`
+          if (seen.has(key)) continue
+          const parsed = stepUsage(step)
+          if (parsed) {
+            seen.add(key)
+            calls.push(parsed)
+          }
+        } catch {}
+      }
+    } catch {}
+  }
+  return calls.length ? sumUsage(calls) : undefined
+}
 
 // agy encodes effort in the model name (gemini-4-neon-high) and rejects an effort that disagrees
 // with that suffix. --effort wins: simmer swaps the suffix. A model without a suffix gets the effort
@@ -113,12 +231,20 @@ function transcriptUsage(state: AcpState, stateDir: string): StreamEvent[] {
       return []
     }
     if (step.type !== 'PLANNER_RESPONSE') return []
-    const value = usage(step.input_tokens, step.output_tokens, step.cache_read_tokens)
+    const value = stepUsage(step)
     if (!value) return []
     return [
       { usage: value, usageKey: `step-${String(step.step_index)}`, context: contextSize(value) }
     ]
   })
+}
+
+// The usage of one model call in agy's transcript. Input tokens leave out the cache read.
+function stepUsage(step: Record<string, unknown>) {
+  const value = usage(step.input_tokens, step.output_tokens, step.cache_read_tokens)
+  return value && typeof step.thinking_tokens === 'number'
+    ? { ...value, thinkingTokens: step.thinking_tokens }
+    : value
 }
 
 // agy reports input tokens without the cache read, like Claude, and thinking apart from output.
@@ -144,6 +270,7 @@ export function agyMessage(
     requests: AcpRequest[]
     send: (message: unknown) => void
     end: () => void
+    log: (text: string) => void
     stateDir: string
   }
 ): StreamEvent[] {
@@ -198,6 +325,7 @@ export function agyMessage(
   const name = io.requests[step]?.[0]
   if (message.error !== undefined) {
     const error = record(message.error)
+    io.log(String(error.message))
     process.stderr.write(`simmer agy: ${name ?? 'request'} failed: ${String(error.message)}\n`)
     state.failed = true
     io.end()
@@ -257,6 +385,18 @@ export async function run(options: RunOptions): Promise<HarnessResult> {
       'simmer agy: WARNING: SIMMER_ALLOW_UNFILTERED=1. agy runs with no guard hooks.\n'
     )
   }
+  const activeQuota = activeQuotaGate(options.model, options.env ?? {})
+  if (activeQuota) {
+    process.stderr.write(
+      `simmer agy: ${activeQuota.pool} quota exhausted until ${new Date(activeQuota.resetAtMs).toISOString()} (${activeQuota.message}); skipping launch\n`
+    )
+    return {
+      exitCode: QUOTA_WAIT_EXIT,
+      finalMessage: '',
+      usage: undefined,
+      killedByWatchdog: false
+    }
+  }
   const hookDir = await mkdtemp(join(tmpdir(), 'simmer-agy-'))
   try {
     const stateDir = join(hookDir, 'state')
@@ -275,6 +415,7 @@ export async function run(options: RunOptions): Promise<HarnessResult> {
       done: false,
       failed: false
     }
+    let errorLog = ''
     // agy gives hooks the hooks folder as cwd; Claude hooks expect the folder the agent works in.
     const env = {
       ...options.env,
@@ -286,22 +427,37 @@ export async function run(options: RunOptions): Promise<HarnessResult> {
     const io = {
       requests,
       stateDir,
+      // Quota messages may come as a JSON-RPC error or as agent text; parseQuotaReset reads both.
+      log: (text: string) => {
+        if (errorLog.length < 32768) errorLog += `${text}\n`
+      },
       send: (message: unknown) => {
         if (stdin?.writable) stdin.write(`${JSON.stringify(message)}\n`)
       },
       end: () => stdin?.end()
     }
-    const result = await runProcess(
+    const rawResult = await runProcess(
       [options.binary, 'acp', '--dangerously-skip-permissions', '--add-dir', hookDir],
       { ...options, env },
       (message) => agyMessage(message, state, io),
-      'inherit',
+      (chunk) => {
+        if (errorLog.length < 32768) errorLog += chunk
+      },
       (pipe) => {
         stdin = pipe
         const [method, params] = requests[0] ?? []
         if (method && params) io.send({ jsonrpc: '2.0', id: 1, method, params: params('') })
       }
     )
+    const childTokens = subagentUsage(stateDir)
+    const result: HarnessResult = childTokens
+      ? {
+          ...rawResult,
+          usage: rawResult.usage ? sumUsage([rawResult.usage, childTokens]) : childTokens
+        }
+      : rawResult
+    const quota = parseQuotaReset(`${errorLog}\n${state.text}`)
+    if (quota) recordQuotaGate(quota, options.env ?? {})
     const stopFile = join(stateDir, STOP_MARKER)
     if (existsSync(stopFile)) {
       const detail = readFileSync(stopFile, 'utf8').trim()
