@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { Writable } from 'node:stream'
@@ -167,6 +167,21 @@ export function agyHooks(hookScript: string, stateDir: string) {
       PreInvocation: [{ type: 'command', command: command('pre-invocation'), timeout: 120 }]
     }
   }
+}
+
+// `agy acp` has no per-run MCP switch: it rejects --settings and reads the servers from
+// <gemini dir>/config/mcp_config.json. To drop them, simmer passes --gemini-dir a mirror of the
+// user's gemini folder that links every entry back, except an empty mcp_config.json. Login lives in
+// the system keyring, and settings, skills and conversations stay the user's own.
+export async function agyGeminiMirror(source: string, target: string) {
+  const link = async (from: string, to: string, skip: string) => {
+    const names = existsSync(from) ? await readdir(from) : []
+    for (const name of names) if (name !== skip) await symlink(join(from, name), join(to, name))
+  }
+  await mkdir(join(target, 'config'), { recursive: true })
+  await link(source, target, 'config')
+  await link(join(source, 'config'), join(target, 'config'), 'mcp_config.json')
+  await writeFile(join(target, 'config', 'mcp_config.json'), '{"mcpServers":{}}\n')
 }
 
 type AcpState = {
@@ -398,6 +413,7 @@ export async function run(options: RunOptions): Promise<HarnessResult> {
     }
   }
   const hookDir = await mkdtemp(join(tmpdir(), 'simmer-agy-'))
+  let geminiDir: string | undefined
   try {
     const stateDir = join(hookDir, 'state')
     await mkdir(join(hookDir, '.agents'))
@@ -423,6 +439,14 @@ export async function run(options: RunOptions): Promise<HarnessResult> {
       ...(options.relaySignalFile ? { SIMMER_RELAY_FILE: options.relaySignalFile } : {})
     }
     const requests = agyRequests(options)
+    // Outside hookDir, which agy adds to the workspace.
+    if (options.keepMcp === false) {
+      geminiDir = await mkdtemp(join(tmpdir(), 'simmer-agy-gemini-'))
+      await agyGeminiMirror(
+        join(options.env?.HOME ?? process.env.HOME ?? homedir(), '.gemini'),
+        geminiDir
+      )
+    }
     let stdin: Writable | undefined
     const io = {
       requests,
@@ -437,7 +461,14 @@ export async function run(options: RunOptions): Promise<HarnessResult> {
       end: () => stdin?.end()
     }
     const rawResult = await runProcess(
-      [options.binary, 'acp', '--dangerously-skip-permissions', '--add-dir', hookDir],
+      [
+        options.binary,
+        'acp',
+        '--dangerously-skip-permissions',
+        '--add-dir',
+        hookDir,
+        ...(geminiDir ? ['--gemini-dir', geminiDir] : [])
+      ],
       { ...options, env },
       (message) => agyMessage(message, state, io),
       (chunk) => {
@@ -472,5 +503,7 @@ export async function run(options: RunOptions): Promise<HarnessResult> {
     return failed && result.exitCode === 0 ? { ...result, exitCode: 1 } : result
   } finally {
     await rm(hookDir, { recursive: true, force: true })
+    // rm removes the mirror's links, not the user's files they point to.
+    if (geminiDir) await rm(geminiDir, { recursive: true, force: true })
   }
 }

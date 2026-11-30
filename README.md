@@ -41,7 +41,7 @@ It sends the full text of the brief file as the prompt and nothing else. It does
 
 - `--harness` defaults to the `harness` in the worktree's `simmer.json`, else `claude`.
 - `--model` sets one model for the whole run. `--effort` sets the reasoning effort. Gemini and Kimi have no effort flag, so simmer ignores `--effort` there and says so on stderr.
-- On Claude, headless `simmer lane` passes `--strict-mcp-config --mcp-config '{"mcpServers":{}}'` by default so user/project MCP server schemas do not bloat static lane context. Pass `--keep-mcp` (or set `"keepMcp": true` in `simmer.json`) when a lane needs MCP tools.
+- `simmer lane` turns off the user's MCP servers by default, so their tool schemas do not bloat the lane's context. On Claude it passes `--strict-mcp-config --mcp-config '{"mcpServers":{}}'`. On agy it passes `--gemini-dir` a temp copy of `~/.gemini` made of links back to the real files, with an empty `config/mcp_config.json`. Pass `--keep-mcp` (or set `"keepMcp": true` in `simmer.json`) when a lane needs MCP tools.
 - The harness runs unattended with the same permission flags as `simmer child`, so it can commit in the worktree.
 - The final message goes to stdout, and to `--out` when given. Token usage goes to stderr when the harness reports it.
 - The watchdog kills a harness that prints nothing and makes no commit for 45 minutes. The run stops after 720 minutes in total.
@@ -135,7 +135,7 @@ simmer validates the config shape and non-empty model names. A `claude:` suffix 
 | Kimi | `kimi -p "<prompt>" --output-format stream-json` with stage instructions in the prompt; prompt mode auto-approves |
 | OpenCode | `OPENCODE_PERMISSION='{"*":"allow"}' opencode run --format json --auto --agent build --dir "<worktree>" "<prompt>"` with stage instructions in the prompt |
 | Crush | `CRUSH_CLIENT_SERVER=0 crush run --quiet --cwd <path> <prompt>` with stage instructions in the prompt. Plain text output; token usage is not reported. |
-| agy | `agy acp --dangerously-skip-permissions --add-dir <per-run hooks folder>`, an ACP (Agent Client Protocol) session over stdin and stdout. simmer sets the model with `session/set_model`, the effort with the `thought_level` option, and sends the prompt with stage instructions in it |
+| agy | `agy acp --dangerously-skip-permissions --add-dir <per-run hooks folder>` (plus `--gemini-dir <mirror>` when MCP servers are off), an ACP (Agent Client Protocol) session over stdin and stdout. simmer sets the model with `session/set_model`, the effort with the `thought_level` option, and sends the prompt with stage instructions in it |
 
 Each adapter returns the exit status, the final message, and token usage.
 `src/harness/registry.ts` defines each harness name, default binary, run function, and default role models.

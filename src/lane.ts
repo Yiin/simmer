@@ -49,8 +49,8 @@ Options:
                               running uncapped
   --watchdog-minutes <n>      Kill the harness after n silent minutes (default 45)
   --timeout-minutes <n>       Kill the harness after n minutes in total (default 720)
-  --keep-mcp                  Keep user/project MCP servers on Claude (default: disabled to
-                              trim static context; also settable via simmer.json keepMcp: true)
+  --keep-mcp                  Keep user/project MCP servers on Claude and agy (default: disabled
+                              to trim static context; also settable via simmer.json keepMcp: true)
   --json                      Print JSON events instead of the final message
   -h, --help                  Show help
 

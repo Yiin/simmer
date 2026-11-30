@@ -187,6 +187,45 @@ test('agy runs over ACP with a per-run hooks folder and parses the live session 
   expect(existsSync(hookDir)).toBe(false)
 })
 
+test('agy without keepMcp runs on a gemini folder mirror with no MCP servers', async () => {
+  const gemini = join(directory, '.gemini')
+  mkdirSync(join(gemini, 'config'), { recursive: true })
+  mkdirSync(join(gemini, 'antigravity-cli'))
+  const servers = '{"mcpServers":{"hypruse":{"command":"hypruse"}}}'
+  writeFileSync(join(gemini, 'config', 'mcp_config.json'), servers)
+  writeFileSync(join(gemini, 'config', 'skills.json'), '{"entries":[]}')
+  writeFileSync(join(gemini, 'antigravity-cli', 'settings.json'), '{"model":"m"}')
+  // The fake agy reads the folder it was given, as agy would.
+  const binary = fakeAgy(`serve(async () => {
+  const dir = args[args.indexOf('--gemini-dir') + 1]
+  if (args.includes('--gemini-dir')) writeFileSync('gemini.json', JSON.stringify(['config/mcp_config.json', 'config/skills.json', 'antigravity-cli/settings.json'].map((file) => readFileSync(dir + '/' + file, 'utf8'))))
+  return { stopReason: 'end_turn' }
+})`)
+  const env = {
+    SIMMER_CLAUDE_SETTINGS: settings,
+    SIMMER_AGY_QUOTA_FILE: join(directory, 'agy-quota.json'),
+    HOME: directory
+  }
+  expect((await runAgy(binary, { keepMcp: false, env })).exitCode).toBe(0)
+  const args = invocation().arguments
+  const mirror = args[args.indexOf('--gemini-dir') + 1] ?? ''
+  expect(args.slice(-2)).toEqual(['--gemini-dir', mirror])
+  expect(JSON.parse(readFileSync(join(directory, 'gemini.json'), 'utf8'))).toEqual([
+    '{"mcpServers":{}}\n',
+    '{"entries":[]}',
+    '{"model":"m"}'
+  ])
+  // Cleanup removes the mirror and leaves the user's files alone.
+  expect(existsSync(mirror)).toBe(false)
+  expect(readFileSync(join(gemini, 'config', 'mcp_config.json'), 'utf8')).toBe(servers)
+  expect(readFileSync(join(gemini, 'antigravity-cli', 'settings.json'), 'utf8')).toBe(
+    '{"model":"m"}'
+  )
+  // keepMcp leaves agy on the user's own folder.
+  expect((await runAgy(binary, { keepMcp: true, env })).exitCode).toBe(0)
+  expect(invocation().arguments).not.toContain('--gemini-dir')
+})
+
 test('--effort wins over the effort suffix of an agy model name', () => {
   expect(agyModel(undefined, undefined)).toEqual({})
   expect(agyModel('gemini-4-neon-high', undefined)).toEqual({ model: 'gemini-4-neon-high' })
