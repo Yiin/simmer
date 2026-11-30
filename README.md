@@ -59,7 +59,7 @@ It sends the full text of the brief file as the prompt and nothing else. It does
 | Kimi | `--model` | not supported |
 | OpenCode | `--model` | `--variant` |
 | Crush | `--model` | `--reasoning-effort` |
-| agy | `--model` | the model's effort suffix (`gemini-4-neon-high` with `--effort low` runs `gemini-4-neon-low`); `--effort` for a model without one |
+| agy | `--model` | the model's effort suffix (`gemini-4-neon-high` with `--effort low` runs `gemini-4-neon-low`); the `thought_level` option for a model without one |
 
 ## One child, step by step
 
@@ -135,7 +135,7 @@ simmer validates the config shape and non-empty model names. A `claude:` suffix 
 | Kimi | `kimi -p "<prompt>" --output-format stream-json` with stage instructions in the prompt; prompt mode auto-approves |
 | OpenCode | `OPENCODE_PERMISSION='{"*":"allow"}' opencode run --format json --auto --agent build --dir "<worktree>" "<prompt>"` with stage instructions in the prompt |
 | Crush | `CRUSH_CLIENT_SERVER=0 crush run --quiet --cwd <path> <prompt>` with stage instructions in the prompt. Plain text output; token usage is not reported. |
-| agy | `agy -p "<prompt>" --output-format stream-json --dangerously-skip-permissions --add-dir <per-run hooks folder>` with stage instructions in the prompt |
+| agy | `agy acp --dangerously-skip-permissions --add-dir <per-run hooks folder>`, an ACP (Agent Client Protocol) session over stdin and stdout. simmer sets the model with `session/set_model`, the effort with the `thought_level` option, and sends the prompt with stage instructions in it |
 
 Each adapter returns the exit status, the final message, and token usage.
 `src/harness/registry.ts` defines each harness name, default binary, run function, and default role models.
@@ -151,6 +151,7 @@ agy has no Claude Code hooks, so simmer brings them over. Each run gets a temp f
 - agy `PreToolUse` runs the Claude `PreToolUse` hooks from `~/.claude/settings.json` (`SIMMER_CLAUDE_SETTINGS` overrides the path) on each tool call, subagent calls included. A Claude block (exit 2, `deny`, `block`, `continue: false`) becomes agy's `deny`.
 - agy's `PostToolUse` cannot change a tool's output. So before each model call, agy `PreInvocation` runs the Claude `PostToolUse` hooks on the new steps of agy's transcript. When a hook would remove or block text, the run stops before the model reads it and simmer exits 75.
 - A guard that cannot run blocks. With no Claude guard hooks at all, simmer exits 78 before agy starts; `SIMMER_ALLOW_UNFILTERED=1` permits the run and prints a warning.
+- ACP reports only the token total of a turn. simmer reads per-call usage from agy's transcript, whose path the `PreInvocation` hook records. Thinking tokens come only with the total at the end.
 - agy reports usage for the main agent only. Subagent tokens are not in the stream.
 
 ### Add a harness

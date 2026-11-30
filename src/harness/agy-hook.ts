@@ -7,7 +7,8 @@
 //                   change a tool's output, so the Claude PostToolUse hooks read the steps added to
 //                   agy's transcript since the last model call. A hook that would rewrite or stop
 //                   the output stops the run before the model reads it. Then the relay message
-//                   (SIMMER_RELAY_FILE) goes to the model as a system message.
+//                   (SIMMER_RELAY_FILE) goes to the model as a system message. It also records
+//                   the transcript path for the harness (transcriptFile).
 // Usage: bun agy-hook.ts pre-tool|pre-invocation <state-dir>, hook JSON on stdin, answer on stdout.
 import { spawnSync } from 'node:child_process'
 import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
@@ -170,6 +171,11 @@ function common(payload: Record<string, unknown>) {
 
 function conversationKey(payload: Record<string, unknown>): string {
   return String(payload.conversationId ?? 'agy').replace(/[^A-Za-z0-9-]/g, '_')
+}
+
+// The state file that holds the transcript path of one agy conversation (the ACP session id).
+export function transcriptFile(stateDir: string, conversationId: unknown): string {
+  return join(stateDir, `transcript-${conversationKey({ conversationId })}`)
 }
 
 function stepNumber(value: unknown): number | undefined {
@@ -383,6 +389,8 @@ export function preInvocation(
   env: NodeJS.ProcessEnv = process.env
 ) {
   const transcript = typeof payload.transcriptPath === 'string' ? payload.transcriptPath : ''
+  // The harness reads per-call usage from this transcript; ACP reports only totals.
+  if (transcript !== '') writeFileSync(transcriptFile(stateDir, payload.conversationId), transcript)
   if (hooks.PostToolUse.length && transcript !== '' && existsSync(transcript)) {
     const offsetFile = join(stateDir, `offset-${conversationKey(payload)}`)
     const recordedTools = loadRecordedTools(stateDir, payload)

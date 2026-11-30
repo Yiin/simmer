@@ -1,12 +1,30 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { agyHooks, agyModelArgs, run } from '../src/harness/agy'
+import { agyHooks, agyMessage, agyModel, agyRequests, run } from '../src/harness/agy'
 import { claudeTool, runClaudeHook } from '../src/harness/agy-hook'
+import { fakeAcp } from './fake-agy-acp'
 
-// A real agy 1.5.12 stream (gemini-3.8-flash-low): a shell command, a subagent, two replies.
-// The tool list is trimmed and paths are scrubbed.
-const fixture = readFileSync(new URL('./fixtures/agy-stream.jsonl', import.meta.url), 'utf8')
+// A real agy 1.5.20 ACP session (gemini-3.8-flash-low): a shell command, a subagent, two replies.
+// The stream is what agy sent after session/new, the transcript its log of that session.
+// Command lists are trimmed and paths are scrubbed.
+const fixture = readFileSync(new URL('./fixtures/agy-acp-stream.jsonl', import.meta.url), 'utf8')
+const transcript = readFileSync(
+  new URL('./fixtures/agy-acp-transcript.jsonl', import.meta.url),
+  'utf8'
+)
+const sessionId = 'a1e3599f-10f9-42e1-a489-47002e6a302b'
+// A fake agy body that plays the fixture: it runs the PreInvocation hook with the transcript, as
+// agy does before its first model call, sends the updates, then answers the prompt.
+const replay = `serve(async (text, session) => {
+  writeFileSync('transcript.jsonl', ${JSON.stringify(transcript)})
+  preInvocation({ conversationId: session, transcriptPath: process.cwd() + '/transcript.jsonl' })
+  const lines = ${JSON.stringify(fixture)}.trim().split('\\n').map((line) => JSON.parse(line))
+  for (const line of lines.slice(0, -1)) send(line)
+  return lines.at(-1).result
+}, '${sessionId}')`
+// A fake agy body that answers the prompt with RESULT and sends nothing else.
+const answer = (result: Record<string, unknown>) => `serve(async () => (${JSON.stringify(result)}))`
 const hookScript = join(import.meta.dir, '..', 'src/harness/agy-hook.ts')
 let directory: string
 let settings: string
@@ -58,7 +76,7 @@ exit 0
 
 afterEach(() => rmSync(directory, { recursive: true, force: true }))
 
-// A fake agy: records its arguments and the hooks.json it was given, then runs BODY.
+// A fake agy acp: records its arguments and the hooks.json it was given, then runs BODY.
 function fakeAgy(body: string) {
   const binary = join(directory, 'agy')
   writeFileSync(
@@ -72,6 +90,7 @@ writeFileSync('invocation.json', JSON.stringify({
   hooks: existsSync(hookDir + '/.agents/hooks.json') ? readFileSync(hookDir + '/.agents/hooks.json', 'utf8') : null,
   cwdEnv: process.env.SIMMER_AGY_CWD ?? null
 }))
+${fakeAcp}
 ${body}
 `,
     { mode: 0o755 }
@@ -95,6 +114,15 @@ function invocation(): { arguments: string[]; hooks: string | null; cwdEnv: stri
   return JSON.parse(readFileSync(join(directory, 'invocation.json'), 'utf8'))
 }
 
+// The JSON-RPC requests the fake agy got, as [method, params].
+function requests(): [string, Record<string, unknown>][] {
+  return readFileSync(join(directory, 'acp-requests.jsonl'), 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line))
+    .map((message) => [message.method, message.params])
+}
+
 // Runs one command from the per-run hooks.json the way agy does: sh, payload on stdin.
 function runHook(command: string, payload: Record<string, unknown>, env: Record<string, string>) {
   // /bin/sh, so a test that breaks PATH breaks only the hooks this command starts.
@@ -105,36 +133,42 @@ function runHook(command: string, payload: Record<string, unknown>, env: Record<
   return JSON.parse(result.stdout.toString())
 }
 
-test('agy runs headless with a per-run hooks folder and parses the live stream fixture', async () => {
-  const binary = fakeAgy(`process.stdout.write(${JSON.stringify(fixture)})`)
-  const result = await runAgy(binary, { model: 'gemini-4-neon-high', effort: 'low' })
+test('agy runs over ACP with a per-run hooks folder and parses the live session fixture', async () => {
+  const binary = fakeAgy(replay)
+  const turns: number[] = []
+  let toolResults = 0
+  const result = await runAgy(binary, {
+    model: 'gemini-3.8-flash-high',
+    effort: 'low',
+    onTurn: (progress) => turns.push(progress.context),
+    onToolResult: () => toolResults++
+  })
   expect(result).toEqual({
     exitCode: 0,
     finalMessage:
-      'Completed both shell commands successfully, producing `42mainz` in the main session and `56subz` from the subagent.\nBoth commands executed successfully, producing `42mainz` and `56subz`.\n',
+      "The main command output is `42mainz`, and the subagent has been launched to run its command. Waiting for the subagent's report.\n\nThe main command produced `42mainz` and the subagent produced `56subz`.",
     usage: {
-      inputTokens: 15534,
-      outputTokens: 141,
-      cacheReadTokens: 20896,
+      inputTokens: 19903,
+      outputTokens: 156,
+      cacheReadTokens: 26655,
       cacheWriteTokens: 0,
       thinkingTokens: 0
     },
-    turns: 4,
-    peakContext: 9427,
+    turns: 3,
+    peakContext: 15807,
     killedByWatchdog: false
   })
+  // Per-call usage comes from the transcript as the run goes; ACP reports only the total.
+  expect(turns).toEqual([15116, 15635, 15807])
+  expect(toolResults).toBe(2)
   const { arguments: args, hooks, cwdEnv } = invocation()
   const hookDir = args[args.indexOf('--add-dir') + 1] ?? ''
-  expect(args).toEqual([
-    '-p',
-    'Do the task.',
-    '--output-format',
-    'stream-json',
-    '--dangerously-skip-permissions',
-    '--add-dir',
-    hookDir,
-    '--model',
-    'gemini-4-neon-low'
+  expect(args).toEqual(['acp', '--dangerously-skip-permissions', '--add-dir', hookDir])
+  expect(requests()).toEqual([
+    ['initialize', { protocolVersion: 1, clientCapabilities: {} }],
+    ['session/new', { cwd: directory, mcpServers: [] }],
+    ['session/set_model', { sessionId, modelId: 'gemini-3.8-flash-low' }],
+    ['session/prompt', { sessionId, prompt: [{ type: 'text', text: 'Do the task.' }] }]
   ])
   expect(cwdEnv).toBe(directory)
   expect(JSON.parse(hooks ?? '{}')).toEqual(agyHooks(hookScript, join(hookDir, 'state')))
@@ -143,24 +177,66 @@ test('agy runs headless with a per-run hooks folder and parses the live stream f
 })
 
 test('--effort wins over the effort suffix of an agy model name', () => {
-  expect(agyModelArgs(undefined, undefined)).toEqual([])
-  expect(agyModelArgs('gemini-4-neon-high', undefined)).toEqual(['--model', 'gemini-4-neon-high'])
-  expect(agyModelArgs('gemini-4-neon-high', 'xhigh')).toEqual(['--model', 'gemini-4-neon-xhigh'])
-  expect(agyModelArgs('gemini-3.8-flash-medium', 'low')).toEqual([
-    '--model',
-    'gemini-3.8-flash-low'
+  expect(agyModel(undefined, undefined)).toEqual({})
+  expect(agyModel('gemini-4-neon-high', undefined)).toEqual({ model: 'gemini-4-neon-high' })
+  expect(agyModel('gemini-4-neon-high', 'xhigh')).toEqual({ model: 'gemini-4-neon-xhigh' })
+  expect(agyModel('gemini-3.8-flash-medium', 'low')).toEqual({ model: 'gemini-3.8-flash-low' })
+  expect(agyModel('claude-sonnet', 'high')).toEqual({ model: 'claude-sonnet', effort: 'high' })
+  expect(agyModel(undefined, 'medium')).toEqual({ effort: 'medium' })
+  // An effort agy cannot encode in the model name goes to the session as thought_level.
+  const base = { prompt: 'p', cwd: '/repo', binary: 'agy', watchdogMinutes: 1 }
+  const sent = agyRequests({ ...base, model: 'claude-sonnet', effort: 'high' }).map(
+    ([method, params]) => [method, params('s')]
+  )
+  expect(sent.slice(2, 4)).toEqual([
+    ['session/set_model', { sessionId: 's', modelId: 'claude-sonnet' }],
+    ['session/set_config_option', { sessionId: 's', configId: 'thought_level', value: 'high' }]
   ])
-  expect(agyModelArgs('claude-sonnet', 'high')).toEqual([
-    '--model',
-    'claude-sonnet',
-    '--effort',
-    'high'
+  expect(agyRequests(base).map(([method]) => method)).toEqual([
+    'initialize',
+    'session/new',
+    'session/prompt'
   ])
-  expect(agyModelArgs(undefined, 'medium')).toEqual(['--effort', 'medium'])
+})
+
+test('agy acp requests get answers: permissions are approved, other methods refused', () => {
+  const sent: unknown[] = []
+  const state = { text: '', afterTool: false, transcriptOffset: 0, done: false, failed: false }
+  const io = {
+    requests: [],
+    send: (message: unknown) => sent.push(message),
+    end: () => {},
+    stateDir: directory
+  }
+  agyMessage(
+    {
+      jsonrpc: '2.0',
+      id: 7,
+      method: 'session/request_permission',
+      params: {
+        options: [
+          { optionId: 'no', kind: 'reject_once' },
+          { optionId: 'once', kind: 'allow_once' },
+          { optionId: 'always', kind: 'allow_always' }
+        ]
+      }
+    },
+    state,
+    io
+  )
+  agyMessage({ jsonrpc: '2.0', id: 8, method: 'fs/read_text_file', params: {} }, state, io)
+  expect(sent).toEqual([
+    { jsonrpc: '2.0', id: 7, result: { outcome: { outcome: 'selected', optionId: 'always' } } },
+    {
+      jsonrpc: '2.0',
+      id: 8,
+      error: { code: -32601, message: 'simmer does not offer fs/read_text_file' }
+    }
+  ])
 })
 
 test('agy refuses to start without guard hooks unless the run allows it', async () => {
-  const binary = fakeAgy(`process.stdout.write(${JSON.stringify(fixture)})`)
+  const binary = fakeAgy(answer({ stopReason: 'end_turn' }))
   const empty = join(directory, 'empty-settings.json')
   writeFileSync(empty, '{"hooks":{}}')
   const refused = await runAgy(binary, { env: { SIMMER_CLAUDE_SETTINGS: empty } })
@@ -172,15 +248,19 @@ test('agy refuses to start without guard hooks unless the run allows it', async 
   expect(allowed.exitCode).toBe(0)
 })
 
-test('agy exit codes: an ERROR result fails, a guard stop is 75, a crash keeps its code', async () => {
-  const failed = fakeAgy(
-    `process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'ERROR', error: 'quota', response: '' } }) + '\\n')`
-  )
-  expect((await runAgy(failed)).exitCode).toBe(1)
-  const stopped = fakeAgy(
-    `writeFileSync(hookDir + '/state/stopped', 'secret\\n')
-process.stdout.write(${JSON.stringify(fixture)})`
-  )
+test('agy exit codes: a turn that does not end well fails, a guard stop is 75, a crash keeps its code', async () => {
+  const refused = fakeAgy(answer({ stopReason: 'refusal' }))
+  expect((await runAgy(refused)).exitCode).toBe(1)
+  // A fake that never answers the prompt and exits 0 still fails the run.
+  const silent = fakeAgy('process.exit(0)')
+  expect((await runAgy(silent)).exitCode).toBe(1)
+  const errored = fakeAgy(`for await (const chunk of Bun.stdin.stream()) {
+  const message = JSON.parse(new TextDecoder().decode(chunk).split('\\n')[0])
+  send({ jsonrpc: '2.0', id: message.id, error: { code: -32602, message: 'quota' } })
+}`)
+  expect((await runAgy(errored)).exitCode).toBe(1)
+  const stopped = fakeAgy(`writeFileSync(hookDir + '/state/stopped', 'secret\\n')
+${answer({ stopReason: 'end_turn' })}`)
   expect((await runAgy(stopped)).exitCode).toBe(75)
   const crashed = fakeAgy('process.exit(3)')
   expect((await runAgy(crashed)).exitCode).toBe(3)
@@ -343,7 +423,7 @@ test('PreInvocation guard logs triggering tool name and file path or command wit
 test('agy prints the guard stop diagnostic detail to stderr on exit 75', () => {
   const binary = fakeAgy(
     `writeFileSync(hookDir + '/state/stopped', 'secret-filter found text (step=4 tool=read_file path=/repo/foo.ts)\\n')
-process.stdout.write(${JSON.stringify(fixture)})`
+${answer({ stopReason: 'end_turn' })}`
   )
   const brief = join(directory, 'brief.md')
   writeFileSync(brief, 'Do the task.')

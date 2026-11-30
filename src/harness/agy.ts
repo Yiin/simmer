@@ -2,7 +2,8 @@ import { existsSync, readFileSync } from 'node:fs'
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { claudeHooks, STOP_MARKER } from './agy-hook'
+import type { Writable } from 'node:stream'
+import { claudeHooks, STOP_MARKER, transcriptFile } from './agy-hook'
 import {
   contextSize,
   type HarnessResult,
@@ -18,14 +19,18 @@ const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
 const HOOK_STOPPED_EXIT = 75
 const NO_GUARDS_EXIT = 78
 
-// agy encodes effort in the model name (gemini-4-neon-high) and rejects --effort that disagrees with
-// that suffix. --effort wins: simmer swaps the suffix. A model without a suffix gets agy's --effort.
-export function agyModelArgs(model: string | undefined, effort: string | undefined): string[] {
-  if (effort === undefined) return model === undefined ? [] : ['--model', model]
-  if (model === undefined) return ['--effort', effort]
+// agy encodes effort in the model name (gemini-4-neon-high) and rejects an effort that disagrees
+// with that suffix. --effort wins: simmer swaps the suffix. A model without a suffix gets the effort
+// as agy's thought_level.
+export function agyModel(
+  model: string | undefined,
+  effort: string | undefined
+): { model?: string; effort?: string } {
+  if (effort === undefined) return model === undefined ? {} : { model }
+  if (model === undefined) return { effort }
   const suffix = EFFORTS.find((level) => model.endsWith(`-${level}`))
-  if (suffix === undefined) return ['--model', model, '--effort', effort]
-  return ['--model', `${model.slice(0, -suffix.length)}${effort}`]
+  if (suffix === undefined) return { model, effort }
+  return { model: `${model.slice(0, -suffix.length)}${effort}` }
 }
 
 function quote(value: string): string {
@@ -46,50 +51,190 @@ export function agyHooks(hookScript: string, stateDir: string) {
   }
 }
 
-// Parses one agy stream-json event. text collects the deltas of the agent response being written.
-export function agyEvent(event: Record<string, unknown>, state: { text: string; step: unknown }) {
-  if (event.event === 'result') {
-    const result = record(event.result)
-    const tokens = record(result.usage)
-    const total = agyUsage(tokens)
-    return {
-      finalMessage:
-        typeof result.response === 'string' && result.response !== '' ? result.response : undefined,
-      failed: result.status !== 'SUCCESS',
-      error: typeof result.error === 'string' ? result.error : undefined,
-      ...(total ? { usage: total, usageKey: 'total' } : {})
-    } satisfies StreamEvent & { failed: boolean; error?: string }
-  }
-  if (event.event !== 'step_update') return {}
-  const step = record(event.step_update)
-  if (step.step_type === 'tool' || step.step_type === 'subagent') {
-    return step.state === 'DONE' || step.state === 'ERROR' ? { toolResult: true } : {}
-  }
-  if (step.step_type !== 'agent_response') return {}
-  if (step.step_index !== state.step) {
-    state.step = step.step_index
-    state.text = ''
-  }
-  if (typeof step.text_delta === 'string') state.text += step.text_delta
-  if (step.state !== 'DONE') return {}
-  const reported = agyUsage(record(step.usage))
-  const finalMessage = state.text.trim() === '' ? undefined : state.text
-  if (!reported) return { finalMessage }
-  return {
-    finalMessage,
-    usage: reported,
-    usageKey: `step-${String(step.step_index)}`,
-    context: contextSize(reported)
-  } satisfies StreamEvent
+type AcpState = {
+  sessionId?: string
+  // The agent's latest message: chunks after the last tool call.
+  text: string
+  afterTool: boolean
+  transcript?: string
+  transcriptOffset: number
+  // The prompt answer arrived; a run that ends without it failed.
+  done: boolean
+  failed: boolean
 }
 
-// agy reports input_tokens without the cache read, like Claude, and thinking apart from output.
-function agyUsage(tokens: Record<string, unknown>) {
-  const value = usage(tokens.input_tokens, tokens.output_tokens, tokens.cache_read_tokens)
+type AcpRequest = [method: string, params: (sessionId: string) => unknown]
+
+// The JSON-RPC requests of one run, in order. Each waits for the answer to the one before.
+export function agyRequests(options: RunOptions): AcpRequest[] {
+  const { model, effort } = agyModel(options.model, options.effort)
+  return [
+    ['initialize', () => ({ protocolVersion: 1, clientCapabilities: {} })],
+    ['session/new', () => ({ cwd: options.cwd, mcpServers: [] })],
+    ...(model === undefined
+      ? []
+      : [
+          ['session/set_model', (sessionId) => ({ sessionId, modelId: model })] satisfies AcpRequest
+        ]),
+    ...(effort === undefined
+      ? []
+      : [
+          [
+            'session/set_config_option',
+            (sessionId) => ({ sessionId, configId: 'thought_level', value: effort })
+          ] satisfies AcpRequest
+        ]),
+    [
+      'session/prompt',
+      (sessionId) => ({ sessionId, prompt: [{ type: 'text', text: workerPrompt(options) }] })
+    ]
+  ]
+}
+
+// Per-call usage from the model calls agy added to its transcript since the last read. ACP itself
+// reports only the total. The PreInvocation hook records the transcript path before the first call.
+function transcriptUsage(state: AcpState, stateDir: string): StreamEvent[] {
+  if (state.transcript === undefined) {
+    const pointer = transcriptFile(stateDir, state.sessionId)
+    if (!existsSync(pointer)) return []
+    state.transcript = readFileSync(pointer, 'utf8')
+  }
+  if (!existsSync(state.transcript)) return []
+  const data = readFileSync(state.transcript)
+  const end = data.lastIndexOf(10) + 1
+  if (end <= state.transcriptOffset) return []
+  const lines = data.subarray(state.transcriptOffset, end).toString('utf8').split('\n')
+  state.transcriptOffset = end
+  return lines.flatMap((line) => {
+    let step: Record<string, unknown>
+    try {
+      step = record(JSON.parse(line))
+    } catch {
+      return []
+    }
+    if (step.type !== 'PLANNER_RESPONSE') return []
+    const value = usage(step.input_tokens, step.output_tokens, step.cache_read_tokens)
+    if (!value) return []
+    return [
+      { usage: value, usageKey: `step-${String(step.step_index)}`, context: contextSize(value) }
+    ]
+  })
+}
+
+// agy reports input tokens without the cache read, like Claude, and thinking apart from output.
+function acpUsage(tokens: Record<string, unknown>) {
+  const value = usage(
+    tokens.inputTokens,
+    tokens.outputTokens,
+    tokens.cachedReadTokens,
+    tokens.cachedWriteTokens
+  )
   if (!value) return undefined
-  return typeof tokens.thinking_tokens === 'number'
-    ? { ...value, thinkingTokens: tokens.thinking_tokens }
+  return typeof tokens.thoughtTokens === 'number'
+    ? { ...value, thinkingTokens: tokens.thoughtTokens }
     : value
+}
+
+// Handles one message from agy acp: answers its requests, sends the next request of the run, and
+// turns session updates into stream events. send writes one JSON-RPC message; end closes stdin.
+export function agyMessage(
+  message: Record<string, unknown>,
+  state: AcpState,
+  io: {
+    requests: AcpRequest[]
+    send: (message: unknown) => void
+    end: () => void
+    stateDir: string
+  }
+): StreamEvent[] {
+  const params = record(message.params)
+  if (message.method === 'session/request_permission') {
+    // simmer runs agy with --dangerously-skip-permissions; approve anything agy still asks.
+    const options = Array.isArray(params.options) ? params.options.map(record) : []
+    const allow =
+      options.find((option) => option.kind === 'allow_always') ??
+      options.find((option) => option.kind === 'allow_once')
+    io.send({
+      jsonrpc: '2.0',
+      id: message.id,
+      result: {
+        outcome: allow
+          ? { outcome: 'selected', optionId: allow.optionId }
+          : { outcome: 'cancelled' }
+      }
+    })
+    return []
+  }
+  if (typeof message.method === 'string' && message.id !== undefined) {
+    io.send({
+      jsonrpc: '2.0',
+      id: message.id,
+      error: { code: -32601, message: `simmer does not offer ${message.method}` }
+    })
+    return []
+  }
+  if (message.method === 'session/update') {
+    const update = record(params.update)
+    const events = transcriptUsage(state, io.stateDir)
+    if (update.sessionUpdate === 'tool_call') state.afterTool = true
+    if (
+      update.sessionUpdate === 'tool_call_update' &&
+      (update.status === 'completed' || update.status === 'failed')
+    ) {
+      state.afterTool = true
+      events.push({ toolResult: true })
+    }
+    const content = record(update.content)
+    if (update.sessionUpdate === 'agent_message_chunk' && typeof content.text === 'string') {
+      if (state.afterTool) state.text = ''
+      state.afterTool = false
+      state.text += content.text
+      if (state.text.trim() !== '') events.push({ finalMessage: state.text })
+    }
+    return events
+  }
+  if (typeof message.id !== 'number') return []
+  const step = message.id - 1
+  const name = io.requests[step]?.[0]
+  if (message.error !== undefined) {
+    const error = record(message.error)
+    process.stderr.write(`simmer agy: ${name ?? 'request'} failed: ${String(error.message)}\n`)
+    state.failed = true
+    io.end()
+    return []
+  }
+  const result = record(message.result)
+  if (name === 'session/new') {
+    if (typeof result.sessionId !== 'string') {
+      process.stderr.write('simmer agy: session/new returned no session id\n')
+      state.failed = true
+      io.end()
+      return []
+    }
+    state.sessionId = result.sessionId
+  }
+  const next = io.requests[step + 1]
+  if (next !== undefined) {
+    io.send({
+      jsonrpc: '2.0',
+      id: step + 2,
+      method: next[0],
+      params: next[1](state.sessionId ?? '')
+    })
+    return []
+  }
+  if (name !== 'session/prompt') return []
+  state.done = true
+  if (result.stopReason !== 'end_turn') {
+    process.stderr.write(`simmer agy: the turn ended with ${String(result.stopReason)}\n`)
+    state.failed = true
+  }
+  io.end()
+  const total = acpUsage(record(result.usage))
+  return [
+    ...transcriptUsage(state, io.stateDir),
+    ...(total ? [{ usage: total, usageKey: 'total' }] : [])
+  ]
 }
 
 export async function run(options: RunOptions): Promise<HarnessResult> {
@@ -123,36 +268,39 @@ export async function run(options: RunOptions): Promise<HarnessResult> {
       `${JSON.stringify(agyHooks(hookScript, stateDir), null, 2)}\n`
     )
     await chmod(join(hookDir, '.agents', 'hooks.json'), 0o444)
-    const state = { text: '', step: undefined as unknown }
-    let failed = false
+    const state: AcpState = {
+      text: '',
+      afterTool: false,
+      transcriptOffset: 0,
+      done: false,
+      failed: false
+    }
     // agy gives hooks the hooks folder as cwd; Claude hooks expect the folder the agent works in.
     const env = {
       ...options.env,
       SIMMER_AGY_CWD: options.cwd,
       ...(options.relaySignalFile ? { SIMMER_RELAY_FILE: options.relaySignalFile } : {})
     }
-    const result = await runProcess(
-      [
-        options.binary,
-        '-p',
-        workerPrompt(options),
-        '--output-format',
-        'stream-json',
-        '--dangerously-skip-permissions',
-        '--add-dir',
-        hookDir,
-        ...agyModelArgs(options.model, options.effort)
-      ],
-      { ...options, env },
-      (event) => {
-        const parsed = agyEvent(event, state)
-        if ('failed' in parsed && parsed.failed) {
-          failed = true
-          if (parsed.error) process.stderr.write(`simmer agy: ${parsed.error}\n`)
-        }
-        return parsed
+    const requests = agyRequests(options)
+    let stdin: Writable | undefined
+    const io = {
+      requests,
+      stateDir,
+      send: (message: unknown) => {
+        if (stdin?.writable) stdin.write(`${JSON.stringify(message)}\n`)
       },
-      'inherit'
+      end: () => stdin?.end()
+    }
+    const result = await runProcess(
+      [options.binary, 'acp', '--dangerously-skip-permissions', '--add-dir', hookDir],
+      { ...options, env },
+      (message) => agyMessage(message, state, io),
+      'inherit',
+      (pipe) => {
+        stdin = pipe
+        const [method, params] = requests[0] ?? []
+        if (method && params) io.send({ jsonrpc: '2.0', id: 1, method, params: params('') })
+      }
     )
     const stopFile = join(stateDir, STOP_MARKER)
     if (existsSync(stopFile)) {
@@ -164,6 +312,7 @@ export async function run(options: RunOptions): Promise<HarnessResult> {
       )
       return { ...result, exitCode: HOOK_STOPPED_EXIT }
     }
+    const failed = state.failed || !state.done
     return failed && result.exitCode === 0 ? { ...result, exitCode: 1 } : result
   } finally {
     await rm(hookDir, { recursive: true, force: true })

@@ -1,6 +1,7 @@
 import { execFile, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { readdir, readFile } from 'node:fs/promises'
+import type { Writable } from 'node:stream'
 import { promisify } from 'node:util'
 import type { RoleModels } from '../config'
 
@@ -254,8 +255,10 @@ async function killTree(processId: number, workerId: string): Promise<void> {
 export async function runProcess(
   command: string[],
   options: RunOptions,
-  parse: ((event: Record<string, unknown>) => StreamEvent) | 'text',
-  stderr: 'ignore' | 'inherit' = 'ignore'
+  parse: ((event: Record<string, unknown>) => StreamEvent | StreamEvent[]) | 'text',
+  stderr: 'ignore' | 'inherit' = 'ignore',
+  // Gets the worker's stdin, for a harness that talks to its CLI (agy acp). Without it stdin is closed.
+  input?: (stdin: Writable) => void
 ): Promise<HarnessResult> {
   let previousHead = await head(options.cwd)
   let lastActivity = performance.now()
@@ -274,8 +277,13 @@ export async function runProcess(
     cwd: options.cwd,
     detached: true,
     env: { ...process.env, ...options.env, SIMMER_HARNESS_ID: workerId },
-    stdio: ['ignore', 'pipe', 'pipe']
+    stdio: ['pipe', 'pipe', 'pipe']
   })
+  // A worker that exits early closes the pipe; the exit code reports that, not a write error.
+  worker.stdin.on('error', () => {})
+  // Without input the worker reads end of file at once, as from /dev/null.
+  if (input) input(worker.stdin)
+  else worker.stdin.end()
   if (stderr === 'inherit') worker.stderr.on('data', (chunk: Buffer) => process.stderr.write(chunk))
   else worker.stderr.resume()
   const watchdogMilliseconds = options.watchdogMinutes * 60000
@@ -297,25 +305,27 @@ export async function runProcess(
     } catch {
       return
     }
-    const event = parse(record(value))
-    if (event.hookStopped) hookStopped = true
-    if (event.finalMessage !== undefined) finalMessage = event.finalMessage
-    const key = event.usageKey ?? String(eventNumber++)
-    if (event.usage) {
-      if (event.usageKey === 'total') tokenUsage.clear()
-      tokenUsage.set(key, event.usage)
+    const parsed = parse(record(value))
+    for (const event of Array.isArray(parsed) ? parsed : [parsed]) {
+      if (event.hookStopped) hookStopped = true
+      if (event.finalMessage !== undefined) finalMessage = event.finalMessage
+      const key = event.usageKey ?? String(eventNumber++)
+      if (event.usage) {
+        if (event.usageKey === 'total') tokenUsage.clear()
+        tokenUsage.set(key, event.usage)
+      }
+      if (event.context !== undefined) {
+        turnContext.set(key, event.context)
+        peakContext = Math.max(peakContext, event.context)
+        options.onTurn?.({
+          turns: turnContext.size,
+          context: event.context,
+          peakContext,
+          usage: sumUsage(tokenUsage.values())
+        })
+      }
+      if (event.toolResult) options.onToolResult?.()
     }
-    if (event.context !== undefined) {
-      turnContext.set(key, event.context)
-      peakContext = Math.max(peakContext, event.context)
-      options.onTurn?.({
-        turns: turnContext.size,
-        context: event.context,
-        peakContext,
-        usage: sumUsage(tokenUsage.values())
-      })
-    }
-    if (event.toolResult) options.onToolResult?.()
   }
 
   worker.stdout.setEncoding('utf8')

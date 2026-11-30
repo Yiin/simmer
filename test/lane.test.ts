@@ -9,6 +9,7 @@ import {
   RELAY_GRACE_TURNS,
   usageSummary
 } from '../src/lane'
+import { fakeAcp } from './fake-agy-acp'
 
 const cliPath = join(import.meta.dir, '..', 'src/cli.ts')
 let directory: string
@@ -173,24 +174,31 @@ test('fails clearly when the brief is missing or empty', () => {
   expect(lane([brief, '--worktree', worktree]).stderr).toBe(`Brief ${brief} is empty\n`)
 })
 
-const flags: Record<Harness, { model: string[]; effort: string[] }> = {
+// agy gets the brief, model, and effort over ACP; see the agy test below.
+const flags: Record<Exclude<Harness, 'agy'>, { model: string[]; effort: string[] }> = {
   claude: { model: ['--model', 'm1'], effort: ['--effort', 'high'] },
   codex: { model: ['-m', 'm1'], effort: ['-c', 'model_reasoning_effort="high"'] },
   omp: { model: ['--model', 'm1'], effort: ['--thinking', 'high'] },
   gemini: { model: ['--model', 'm1'], effort: [] },
   kimi: { model: ['--model', 'm1'], effort: [] },
   opencode: { model: ['--model', 'm1'], effort: ['--variant', 'high'] },
-  crush: { model: ['--model', 'm1'], effort: ['--reasoning-effort', 'high'] },
-  agy: { model: ['--model', 'm1'], effort: ['--effort', 'high'] }
+  crush: { model: ['--model', 'm1'], effort: ['--reasoning-effort', 'high'] }
 }
 
 for (const [harness, expected] of Object.entries(flags)) {
   test(`${harness} gets the raw brief, the model, and the effort`, () => {
     fake(harness, '')
-    const result = lane(
-      [brief, '--worktree', worktree, '--harness', harness, '--model', 'm1', '--effort', 'high'],
-      harness === 'agy' ? { SIMMER_ALLOW_UNFILTERED: '1' } : {}
-    )
+    const result = lane([
+      brief,
+      '--worktree',
+      worktree,
+      '--harness',
+      harness,
+      '--model',
+      'm1',
+      '--effort',
+      'high'
+    ])
     const args = invocation()
     const text = readFileSync(brief, 'utf8')
     expect(args).toContain(text)
@@ -208,6 +216,30 @@ for (const [harness, expected] of Object.entries(flags)) {
     }
   })
 }
+
+test('agy gets the raw brief, the model, and the effort over ACP', () => {
+  fake('agy', `${fakeAcp}\nserve(async () => ({ stopReason: 'end_turn' }))`)
+  const result = lane(
+    [brief, '--worktree', worktree, '--harness', 'agy', '--model', 'm1', '--effort', 'high'],
+    { SIMMER_ALLOW_UNFILTERED: '1' }
+  )
+  expect(result.exitCode).toBe(0)
+  expect(result.stderr).not.toContain('ignoring --effort')
+  const sent = readFileSync(join(worktree, 'acp-requests.jsonl'), 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line))
+  expect(sent.map((message) => message.method)).toEqual([
+    'initialize',
+    'session/new',
+    'session/set_model',
+    'session/set_config_option',
+    'session/prompt'
+  ])
+  expect(sent[2].params.modelId).toBe('m1')
+  expect(sent[3].params).toMatchObject({ configId: 'thought_level', value: 'high' })
+  expect(sent[4].params.prompt).toEqual([{ type: 'text', text: readFileSync(brief, 'utf8') }])
+})
 
 test('leaves model and effort flags out when not given', () => {
   fake('codex', '')
@@ -643,34 +675,32 @@ test('a harness without relay support ignores the ceiling with a warning', () =>
   expect(invocation()).not.toContain('--settings')
 })
 
-// A fake agy for relay tests. Each turn reports a model call with the given context and a tool
-// result, then runs simmer's PreInvocation hook from the per-run hooks.json, as agy does before the
-// next model call. A relay arrives there as a system message, and the agent hands off.
-const relayAgy = `
+// A fake agy acp for relay tests. Before each model call it runs simmer's PreInvocation hook, as
+// agy does; a relay arrives there as a system message, and the agent hands off. Each call logs its
+// usage to the transcript and makes one tool call; ACP reports only the total.
+const relayAgy = `${fakeAcp}
 import { appendFileSync, existsSync, readFileSync } from 'node:fs'
-const prompt = process.argv[process.argv.indexOf('-p') + 1]
-const hookDir = process.argv[process.argv.indexOf('--add-dir') + 1]
-const hooks = JSON.parse(readFileSync(hookDir + '/.agents/hooks.json', 'utf8'))['simmer-guard']
 const run = (existsSync('runs') ? readFileSync('runs', 'utf8').split('\\n').length - 1 : 0) + 1
 appendFileSync('runs', run + '\\n')
-writeFileSync('prompt-' + run + '.txt', prompt)
-const say = (event) => process.stdout.write(JSON.stringify(event) + '\\n')
-const contexts = run === 1 ? [3000, 9000, 9500, 9800] : [1000]
-let asked
-for (let turn = 0; turn < contexts.length; turn++) {
-  say({ event: 'step_update', step_update: { step_index: turn * 2, state: 'DONE', step_type: 'agent_response',
-    usage: { input_tokens: 10, output_tokens: 1, thinking_tokens: 1, cache_read_tokens: contexts[turn] - 10 } } })
-  say({ event: 'step_update', step_update: { step_index: turn * 2 + 1, state: 'DONE', step_type: 'tool', tool_name: 'run_command' } })
-  await Bun.sleep(100)
-  const hook = Bun.spawnSync(['sh', '-c', hooks.PreInvocation[0].command], {
-    stdin: new TextEncoder().encode(JSON.stringify({ hookEventName: 'PreInvocation', conversationId: 'c' + run }))
-  })
-  const answer = JSON.parse(hook.stdout.toString() || '{}')
-  asked = answer.injectSteps?.[0]?.systemMessage?.systemMessage
-  if (asked) { writeFileSync('asked-' + run + '.txt', asked); break }
-}
-const text = asked ? 'Done: commit abc123.\\nNext: step two.\\n\\nRELAY-HANDOFF' : 'FINISHED run ' + run
-say({ event: 'result', result: { status: 'SUCCESS', response: text, num_turns: 1 } })
+const transcriptPath = process.cwd() + '/transcript-' + run + '.jsonl'
+serve(async (prompt, session) => {
+  writeFileSync('prompt-' + run + '.txt', prompt)
+  const contexts = run === 1 ? [3000, 9000, 9500, 9800] : [1000]
+  let asked
+  for (let turn = 0; turn < contexts.length; turn++) {
+    asked = preInvocation({ conversationId: session, transcriptPath }).injectSteps?.[0]?.systemMessage?.systemMessage
+    if (asked) { writeFileSync('asked-' + run + '.txt', asked); break }
+    appendFileSync(transcriptPath, JSON.stringify({ step_index: turn * 2 + 1, source: 'MODEL', type: 'PLANNER_RESPONSE',
+      input_tokens: 10, output_tokens: 1, cache_read_tokens: contexts[turn] - 10 }) + '\\n')
+    update(session, { sessionUpdate: 'tool_call', toolCallId: 't' + turn, status: 'in_progress' })
+    update(session, { sessionUpdate: 'tool_call_update', toolCallId: 't' + turn, status: 'completed' })
+    await Bun.sleep(100)
+  }
+  const text = asked ? 'Done: commit abc123.\\nNext: step two.\\n\\nRELAY-HANDOFF' : 'FINISHED run ' + run
+  update(session, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } })
+  const calls = run === 1 ? 2 : 1
+  return { stopReason: 'end_turn', usage: { inputTokens: 10 * calls, outputTokens: calls, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: calls } }
+}, 'session-' + run)
 `
 
 test('agy relays at the ceiling through its PreInvocation hook', () => {
